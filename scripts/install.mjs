@@ -1580,6 +1580,8 @@ function printWindowsAuthRecovery() {
   console.log(`  ${dim('Recovery options:')}`);
   console.log(`  ${dim('  1. Uninstall PostgreSQL and re-run this installer:')}`);
   console.log(`  ${dim('       winget uninstall PostgreSQL.PostgreSQL.17')}`);
+  console.log(`  ${dim('     Warning: this affects every database in this PostgreSQL, including')}`);
+  console.log(`  ${dim('     ones other apps use. Back them up first (pg_dumpall).')}`);
   console.log('');
   console.log(`  ${dim('  2. Reset the postgres password manually (as Administrator):')}`);
   console.log(`  ${dim('       Stop-Service postgresql-x64-17')}`);
