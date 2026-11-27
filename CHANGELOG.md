@@ -4,6 +4,16 @@ What changed in each ARI release. `./ari update` links here when it offers a rel
 
 Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by their commits: https://github.com/ARIsoftware/ARI/tags
 
+## Unreleased
+
+### Timeline
+
+- The chart now ends five days after your last event instead of drawing empty days all the way to 2040. If today is later than every event, it ends five days after today. Events can still be dated up to Dec 31, 2040; the chart grows when you add a later one.
+
+### Dependencies
+
+- Next.js is now 16.4.6, which fixes two cache-leak advisories affecting 16.4.3 (GHSA-mfr8-8qww-v76h, GHSA-vc7v-qv4w-wrv8).
+
 ## 2.1.1
 
 ### Fonts

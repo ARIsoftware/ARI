@@ -27,6 +27,7 @@ import {
   dayIndexOf,
   formatEventDate,
   todayIso,
+  visibleDayCount,
 } from '../lib/timeline-range'
 
 interface TimelineChartProps {
@@ -56,17 +57,17 @@ const LABEL_MAX_W = 270
 const LABEL_CHAR_W = 9.5 // avg px per character at text-lg font-semibold
 const LABEL_GAP = 12
 
-// Zoom = horizontal room per day tick, in px. The chart scrolls horizontally
-// when TOTAL_DAYS * spacing exceeds the viewport; 'fit' squeezes the whole
-// range into the visible width. The range spans years, so the first visit
-// opens at INITIAL_SPACING centered on today rather than 'fit'; the zoom
-// percentage shown to the user is relative to DEFAULT_SPACING.
+// Zoom = horizontal room per day tick, in px. The chart draws only the days in
+// use (visibleDayCount: up to the last event plus a buffer) and scrolls
+// horizontally when that many days * spacing exceeds the viewport; 'fit'
+// squeezes them into the visible width. The first visit opens at
+// INITIAL_SPACING centered on today rather than 'fit'; the zoom percentage
+// shown to the user is relative to DEFAULT_SPACING.
 const ZOOM_LEVELS = [8, 12, 16, 24, 32, 48, 64]
 const DEFAULT_SPACING = 32
 const INITIAL_SPACING = 16
 const ZOOM_STORAGE_KEY = 'ari-timeline-zoom'
 type ZoomSpacing = number | 'fit'
-const FALLBACK_WIDTH = TOTAL_DAYS * DEFAULT_SPACING
 
 // Below this many px per day the day ticks, day numbers and month labels have
 // no room (the whole range 'fit' into a viewport is well under 1px/day), so
@@ -87,14 +88,6 @@ function getServerZoom(): string | null {
 }
 
 const NUMBERED_DAYS = new Set([1, 5, 10, 15, 20, 25, 30])
-
-function leftPctNum(index: number): number {
-  return (index / (TOTAL_DAYS - 1)) * 100
-}
-
-function leftPct(index: number): string {
-  return `${leftPctNum(index)}%`
-}
 
 function labelHalfWidth(name: string): number {
   return Math.min(LABEL_MAX_W, name.length * LABEL_CHAR_W + 16) / 2
@@ -133,6 +126,22 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
   }, [])
 
   const today = todayIso()
+  // The chart stops shortly after the last event instead of running to 2040.
+  const visibleDays = visibleDayCount(
+    events.map((event) => event.event_date),
+    today
+  )
+  const leftPctNum = (index: number) => (index / (visibleDays - 1)) * 100
+  const leftPct = (index: number) => `${leftPctNum(index)}%`
+  const days = ALL_DAYS.slice(0, visibleDays)
+  // The last visible month and year are usually cut short; center their labels
+  // on the part that shows.
+  const clip = <T extends { startIndex: number; endIndex: number }>(segments: T[]): T[] =>
+    segments
+      .filter((seg) => seg.startIndex < visibleDays)
+      .map((seg) => ({ ...seg, endIndex: Math.min(seg.endIndex, visibleDays - 1) }))
+  const months = clip(MONTH_SEGMENTS)
+  const years = clip(YEAR_SEGMENTS)
   const todayInRange = today >= TIMELINE_START && today <= TIMELINE_END
   const todayIndex = todayInRange ? dayIndexOf(today) : null
   // If today is past the whole range, everything is in the past.
@@ -150,8 +159,8 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
       return
     }
     if (spacing === 'fit' || !centerOnToday.current) return
-    el.scrollLeft = (leftPctNum(todayIndex ?? 0) / 100) * el.scrollWidth - el.clientWidth / 2
-  }, [spacing, todayIndex])
+    el.scrollLeft = ((todayIndex ?? 0) / (visibleDays - 1)) * el.scrollWidth - el.clientWidth / 2
+  }, [spacing, todayIndex, visibleDays])
 
   const changeZoom = (next: ZoomSpacing) => {
     const el = scrollRef.current
@@ -166,12 +175,12 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
   // Effective px-per-day, used to step in/out from 'fit' mode too. In fit mode
   // the measured chart width tracks the viewport, so it serves as the basis.
   const effectiveSpacing =
-    spacing === 'fit' ? (chartWidth > 0 ? chartWidth / TOTAL_DAYS : 8) : spacing
+    spacing === 'fit' ? (chartWidth > 0 ? chartWidth / visibleDays : 8) : spacing
   const zoomInLevel = ZOOM_LEVELS.find((l) => l > effectiveSpacing + 0.5)
   const zoomOutLevel = [...ZOOM_LEVELS].reverse().find((l) => l < effectiveSpacing - 0.5)
   const showDayDetail = effectiveSpacing >= DAY_DETAIL_MIN_SPACING
 
-  const width = chartWidth || FALLBACK_WIDTH
+  const width = chartWidth || visibleDays * DEFAULT_SPACING
 
   // Sort by date (id tiebreaker keeps order stable), then assign tiers:
   // isolated events get the tall default; clustered events take the shortest
@@ -179,7 +188,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
   const tierLastRight = TIER_HEIGHTS.map(() => Number.NEGATIVE_INFINITY)
   const positioned = events
     .map((event) => ({ event, index: dayIndexOf(event.event_date) }))
-    .filter(({ index }) => index >= 0 && index < TOTAL_DAYS)
+    .filter(({ index }) => index >= 0 && index < visibleDays)
     .sort(
       (a, b) =>
         a.event.event_date.localeCompare(b.event.event_date) || a.event.id.localeCompare(b.event.id)
@@ -241,7 +250,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
           className="h-8 w-8"
           onClick={() => changeZoom('fit')}
           disabled={spacing === 'fit'}
-          aria-label="Fit entire range"
+          aria-label="Fit entire timeline"
         >
           <Maximize className="h-4 w-4" />
         </Button>
@@ -252,14 +261,14 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
           left: 100% don't spill past the padding box and trigger a scrollbar. */}
       <div
         className="h-[630px] px-4"
-        style={spacing === 'fit' ? undefined : { minWidth: TOTAL_DAYS * spacing }}
+        style={spacing === 'fit' ? undefined : { minWidth: visibleDays * spacing }}
       >
         <div ref={chartRef} className="relative h-full">
         {showDayDetail ? (
           <>
             {/* Day ticks (decorative) */}
             <div aria-hidden="true">
-              {ALL_DAYS.map((info, i) => (
+              {days.map((info, i) => (
                 <div
                   key={info.iso}
                   className={cn(
@@ -274,7 +283,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
 
             {/* Day numbers + month labels (axis chrome, decorative) */}
             <div aria-hidden="true">
-              {ALL_DAYS.map((info, i) => {
+              {days.map((info, i) => {
                 const isToday = i === todayIndex
                 if (!NUMBERED_DAYS.has(info.day) && !isToday && !eventDayIndexes.has(i)) return null
                 return (
@@ -292,7 +301,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
                   </span>
                 )
               })}
-              {MONTH_SEGMENTS.map((seg) => (
+              {months.map((seg) => (
                 <span
                   key={seg.startIndex}
                   className="absolute -translate-x-1/2 whitespace-nowrap text-sm font-medium tracking-[0.25em] text-muted-foreground/60"
@@ -307,7 +316,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
           <>
             {/* Overview axis: a tick at each month start (taller at each year) */}
             <div aria-hidden="true">
-              {MONTH_SEGMENTS.map((seg) => (
+              {months.map((seg) => (
                 <div
                   key={seg.startIndex}
                   className={cn(
@@ -318,7 +327,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
                   style={{ left: leftPct(seg.startIndex), bottom: BASELINE, height: seg.month === 1 ? 36 : 20 }}
                 />
               ))}
-              {YEAR_SEGMENTS.map((seg) => (
+              {years.map((seg) => (
                 <span
                   key={seg.year}
                   className="absolute -translate-x-1/2 text-sm font-medium tabular-nums tracking-[0.25em] text-muted-foreground/60"

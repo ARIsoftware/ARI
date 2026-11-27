@@ -1,9 +1,10 @@
 /**
  * Timeline module - fixed date range and pure date helpers.
  *
- * The timeline spans a FIXED range (Sep 1, 2026 – Dec 31, 2040) per the module
- * spec. All dates are handled as 'YYYY-MM-DD' strings and mapped to UTC-midnight
- * milliseconds so day math is immune to DST shifts.
+ * Events may be dated anywhere in a FIXED range (Sep 1, 2026 – Dec 31, 2040) per
+ * the module spec. The chart draws only the part of it that is in use — see
+ * visibleDayCount(). All dates are handled as 'YYYY-MM-DD' strings and mapped to
+ * UTC-midnight milliseconds so day math is immune to DST shifts.
  */
 
 export const TIMELINE_START = '2026-09-01'
@@ -38,6 +39,24 @@ export function dayIndexOf(iso: string): number {
 }
 
 export const TOTAL_DAYS = dayIndexOf(TIMELINE_END) + 1
+
+/** Days of empty timeline drawn after the last event (or today). */
+export const VISIBLE_BUFFER_DAYS = 5
+
+/**
+ * How many days of the range the chart draws, counted from TIMELINE_START.
+ *
+ * The chart ends VISIBLE_BUFFER_DAYS after the latest event — or after today
+ * when today is later, so the today marker is never cut off — and never past
+ * TIMELINE_END. A last event on Apr 5 ends the chart on Apr 10.
+ */
+export function visibleDayCount(eventDates: readonly string[], today: string): number {
+  let anchor = TIMELINE_START
+  for (const date of [...eventDates, today]) {
+    if (date > anchor) anchor = date
+  }
+  return Math.min(TOTAL_DAYS, dayIndexOf(anchor) + VISIBLE_BUFFER_DAYS + 1)
+}
 
 export interface DayInfo {
   iso: string

@@ -14,6 +14,8 @@ import {
   MONTH_SEGMENTS,
   YEAR_SEGMENTS,
   ALL_DAYS,
+  VISIBLE_BUFFER_DAYS,
+  visibleDayCount,
 } from '@/modules-core/timeline/lib/timeline-range'
 
 // ─── constants ────────────────────────────────────────────────────────────────
@@ -166,5 +168,44 @@ describe('ALL_DAYS', () => {
     expect(ALL_DAYS[0].iso).toBe('2026-09-01')
     expect(ALL_DAYS[ALL_DAYS.length - 1].iso).toBe('2040-12-31')
     expect(ALL_DAYS[30]).toEqual(dayInfoOf(30))
+  })
+})
+
+// ─── visibleDayCount ──────────────────────────────────────────────────────────
+
+describe('visibleDayCount', () => {
+  const lastVisible = (dates: string[], today: string) =>
+    dayInfoOf(visibleDayCount(dates, today) - 1).iso
+
+  it('buffers five days', () => {
+    expect(VISIBLE_BUFFER_DAYS).toBe(5)
+  })
+
+  it('ends five days after the last event', () => {
+    expect(lastVisible(['2027-01-07', '2027-04-05', '2027-01-11'], '2026-11-27')).toBe('2027-04-10')
+  })
+
+  it('rolls over month and year ends, leap day included', () => {
+    expect(lastVisible(['2027-12-29'], '2026-11-27')).toBe('2028-01-03')
+    expect(lastVisible(['2028-02-26'], '2026-11-27')).toBe('2028-03-02')
+  })
+
+  it('follows today when today is later than every event', () => {
+    expect(lastVisible(['2026-10-01'], '2026-11-27')).toBe('2026-12-02')
+  })
+
+  it('with no events, buffers from today', () => {
+    expect(lastVisible([], '2026-11-27')).toBe('2026-12-02')
+  })
+
+  it('before the range starts, buffers from the range start', () => {
+    expect(lastVisible([], '2026-01-01')).toBe('2026-09-06')
+  })
+
+  it('never runs past the end of the range', () => {
+    expect(lastVisible(['2040-12-26'], '2026-11-27')).toBe('2040-12-31')
+    expect(visibleDayCount(['2040-12-28'], '2026-11-27')).toBe(TOTAL_DAYS)
+    expect(visibleDayCount([], '2045-06-01')).toBe(TOTAL_DAYS)
+    expect(lastVisible(['2040-12-20'], '2026-11-27')).toBe('2040-12-25')
   })
 })
