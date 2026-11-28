@@ -4,7 +4,7 @@ import { DEFAULT_BUCKET_CONFIG } from './types'
 import { LocalFilesystemProvider } from './local'
 import { S3StorageProvider } from './s3'
 import type { StorageConfig } from './config'
-import { isVercel } from '@/lib/deployment'
+import { isManagedDeployment } from '@/lib/deployment'
 
 export * from './types'
 export { sanitizeFilename, sanitizeBucketName, validateStoredFilename } from './sanitize'
@@ -88,10 +88,13 @@ export function getStorageProvider(config: StorageConfig | string = 'filesystem'
   return provider
 }
 
-/** Returns true if running on Vercel with local filesystem storage (which won't persist) */
+/**
+ * Returns true on a hosted platform (Vercel, Cloudflare) with local filesystem
+ * storage, which won't persist there.
+ */
 export function isStorageUnavailable(config: StorageConfig | string = 'filesystem'): boolean {
   const providerType = typeof config === 'string' ? config : config.provider
-  return isVercel() && providerType === 'filesystem'
+  return isManagedDeployment() && providerType === 'filesystem'
 }
 
 // Bucket config registry

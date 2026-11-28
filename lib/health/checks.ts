@@ -31,6 +31,7 @@ import {
   isStorageUnavailable,
 } from '@/lib/storage'
 import { safeErrorResponse } from '@/lib/api-error'
+import { getDeploymentTarget, type DeploymentTarget } from '@/lib/deployment'
 
 /** The RLS-scoped query runner handed out by `getAuthenticatedUser()`. */
 export type WithRLS = <T>(operation: (db: DrizzleDb) => Promise<T>) => Promise<T>
@@ -281,6 +282,8 @@ export interface StorageFilesystemPayload {
   exists?: boolean
   writable?: boolean
   isEphemeral?: boolean
+  /** Where ARI runs ('local' | 'vercel' | 'cloudflare'), for the ephemeral-disk warning. */
+  platform?: DeploymentTarget
   error?: string
 }
 
@@ -322,6 +325,7 @@ export async function checkStorageFilesystem(): Promise<StorageFilesystemPayload
     exists,
     writable,
     isEphemeral,
+    platform: getDeploymentTarget(),
     ...(error ? { error } : {}),
   }
 }

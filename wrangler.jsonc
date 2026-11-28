@@ -1,0 +1,44 @@
+// ARI on Cloudflare Containers — used by the "Deploy to Cloudflare" button and
+// `npx wrangler deploy`. A local install ignores this file.
+//
+// The Worker (cloudflare/worker.ts) sends every request to one Durable Object,
+// which runs ARI's Docker image (Dockerfile) as a container. Configuration
+// (DATABASE_URL, BETTER_AUTH_SECRET, ...) is stored as Worker *secrets* by the
+// /welcome setup wizard — never add those names under "vars": a var with a
+// secret's name replaces the secret on deploy.
+{
+  "name": "ari",
+  "main": "cloudflare/worker.ts",
+  "compatibility_date": "2026-11-20",
+  "observability": { "enabled": true },
+
+  "containers": [
+    {
+      "class_name": "AriContainer",
+      // Immutable once deployed. "default" is deprecated; durable_object is
+      // the policy Cloudflare recommends for ctx.container.
+      "scheduling_policy": "durable_object",
+      // Build context defaults to the Dockerfile's directory (the repo root).
+      "images": { "app": { "dockerfile": "./Dockerfile" } }
+    }
+  ],
+
+  "durable_objects": {
+    "bindings": [{ "name": "ARI_CONTAINER", "class_name": "AriContainer" }],
+    // A rebuild (e.g. after a module install) reaches the running object
+    // within a minute instead of the 5-minute default; in-flight requests
+    // get that minute to finish. Not carried between deploys, so it lives here.
+    "code_update_strategy": { "mode": "deferred", "max_delay": 60 }
+  },
+
+  "exports": {
+    "AriContainer": { "type": "durable-object", "storage": "sqlite" }
+  },
+
+  "vars": {
+    "ARI_DEPLOYMENT_TARGET": "cloudflare",
+    // Container size: lite | basic | standard-1 ... standard-4. basic is
+    // 1/4 vCPU and 1 GiB; raise it here if ARI feels slow.
+    "ARI_CONTAINER_INSTANCE": "basic"
+  }
+}

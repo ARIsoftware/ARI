@@ -29,6 +29,9 @@ vi.mock('fs/promises', () => ({
   readFile: vi.fn(),
   readdir: vi.fn(),
   utimes: vi.fn(),
+  mkdtemp: vi.fn(),
+  rm: vi.fn(),
+  writeFile: vi.fn(),
 }))
 
 // ── child_process mock ────────────────────────────────────────────────────────
@@ -40,13 +43,16 @@ vi.mock('child_process', () => ({
 // ── import SUT + mocked helpers after vi.mock ─────────────────────────────────
 
 import { installModuleNpmDeps, validateNpmDeps } from '@/lib/modules/npm-installer'
-import { readFile, readdir, utimes } from 'fs/promises'
+import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'fs/promises'
 import { spawn } from 'child_process'
 import { satisfies, rangeAnchor } from '@/scripts/lib/semver-range.js'
 
 const mockReadFile = readFile as unknown as ReturnType<typeof vi.fn>
 const mockReaddir = readdir as unknown as ReturnType<typeof vi.fn>
 const mockUtimes = utimes as unknown as ReturnType<typeof vi.fn>
+const mockMkdtemp = mkdtemp as unknown as ReturnType<typeof vi.fn>
+const mockRm = rm as unknown as ReturnType<typeof vi.fn>
+const mockWriteFile = writeFile as unknown as ReturnType<typeof vi.fn>
 const mockSpawn = spawn as unknown as ReturnType<typeof vi.fn>
 const mockSatisfies = satisfies as unknown as ReturnType<typeof vi.fn>
 const mockRangeAnchor = rangeAnchor as unknown as ReturnType<typeof vi.fn>
@@ -95,7 +101,7 @@ function makeChildProcess(options: {
 
 const MODULE_DIR = '/fake/module-dir'
 const BASE_OPTS = {
-  isVercel: false as const,
+  platform: 'local' as const,
   githubConfigured: undefined as undefined,
 }
 
@@ -157,7 +163,7 @@ describe('installModuleNpmDeps — vercel without GitHub', () => {
       'test-module',
       { 'some-pkg': '^1.0.0' },
       MODULE_DIR,
-      { isVercel: true, githubConfigured: false },
+      { platform: 'vercel', githubConfigured: false },
     )
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.error).toMatch(/GitHub/)
@@ -263,7 +269,6 @@ describe('installModuleNpmDeps — vercel path', () => {
   beforeEach(() => vi.clearAllMocks())
 
   it('returns mutated package.json on vercel without spawning pnpm', async () => {
-    mockReadFile.mockResolvedValueOnce(makeRootPkg({ existing: '^1.0.0' }))
     // new-pkg not in rootDeps, so rangeAnchor/satisfies won't be called
     mockRangeAnchor.mockReturnValue(null)
 
@@ -272,7 +277,12 @@ describe('installModuleNpmDeps — vercel path', () => {
       'test-module',
       { 'new-pkg': '^2.0.0' },
       MODULE_DIR,
-      { isVercel: true, githubConfigured: true, onEvent: (e) => events.push(e) },
+      {
+        platform: 'vercel',
+        githubConfigured: true,
+        repoFiles: { 'package.json': makeRootPkg({ existing: '^1.0.0' }) },
+        onEvent: (e) => events.push(e),
+      },
     )
     expect(result).toMatchObject({ ok: true, skipped: 'vercel' })
     if (result.ok && result.skipped === 'vercel') {
@@ -284,6 +294,40 @@ describe('installModuleNpmDeps — vercel path', () => {
     }
     expect(events.some(e => e.type === 'start')).toBe(true)
     expect(events.some(e => e.type === 'done')).toBe(true)
+    // The branch's package.json, never the running deployment's copy.
+    expect(mockReadFile).not.toHaveBeenCalled()
+  })
+
+  it('merges into the branch package.json, keeping deps a newer commit added', async () => {
+    // The deployment was built before another install committed `added-later`.
+    mockReadFile.mockResolvedValue(makeRootPkg({ existing: '^1.0.0' }))
+    mockRangeAnchor.mockReturnValue(null)
+    const result = await installModuleNpmDeps('test-module', { 'new-pkg': '^2.0.0' }, MODULE_DIR, {
+      platform: 'vercel',
+      githubConfigured: true,
+      repoFiles: {
+        'package.json': makeRootPkg({ existing: '^1.0.0', 'added-later': '^3.0.0' }),
+      },
+    })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(JSON.parse(result.mutatedPackageJson!).dependencies).toMatchObject({
+        'added-later': '^3.0.0',
+        'new-pkg': '^2.0.0',
+      })
+    }
+  })
+
+  it('fails instead of falling back to the local package.json when the branch copy is missing', async () => {
+    const result = await installModuleNpmDeps('test-module', { 'new-pkg': '^2.0.0' }, MODULE_DIR, {
+      platform: 'vercel',
+      githubConfigured: true,
+    })
+    expect(result).toEqual({
+      ok: false,
+      error: 'Failed to read root package.json: package.json was not read from the GitHub branch',
+    })
+    expect(mockReadFile).not.toHaveBeenCalled()
   })
 })
 
@@ -791,5 +835,100 @@ describe('spawnPnpmAdd — kill on timeout', () => {
     expect(child.kill).toHaveBeenCalledWith('SIGTERM')
 
     vi.useRealTimers()
+  })
+})
+
+// ── installModuleNpmDeps — cloudflare path (package.json + pnpm-lock.yaml) ──
+
+describe('installModuleNpmDeps — cloudflare path', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockRangeAnchor.mockReturnValue(null)
+    mockMkdtemp.mockResolvedValue('/tmp/ari-lockfile-abc')
+    mockWriteFile.mockResolvedValue(undefined)
+    mockRm.mockResolvedValue(undefined)
+  })
+
+  it('refuses without GitHub configured, naming the Worker secrets', async () => {
+    const result = await installModuleNpmDeps('test-module', { 'some-pkg': '^1.0.0' }, MODULE_DIR, {
+      platform: 'cloudflare',
+      githubConfigured: false,
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toMatch(/Cloudflare.*GITHUB_REPO_OWNER/)
+  })
+
+  it('resolves the lockfile in a temp copy of the branch manifests and returns both files', async () => {
+    mockReadFile.mockResolvedValueOnce('lockfileVersion: 9.0\nnew-pkg: 2.0.0\n')
+    mockSpawn.mockReturnValue(makeChildProcess({ exitCode: 0 }))
+
+    const result = await installModuleNpmDeps('test-module', { 'new-pkg': '^2.0.0' }, MODULE_DIR, {
+      platform: 'cloudflare',
+      githubConfigured: true,
+      repoFiles: {
+        'package.json': makeRootPkg({ existing: '^1.0.0' }),
+        'pnpm-lock.yaml': 'lockfileVersion: 9.0\n',
+        'pnpm-workspace.yaml': 'minimumReleaseAge: 5760\n',
+        '.npmrc': null, // absent from the branch
+      },
+    })
+
+    expect(result).toMatchObject({ ok: true, skipped: 'cloudflare', installed: ['new-pkg'] })
+    if (result.ok && result.skipped === 'cloudflare') {
+      expect(JSON.parse(result.mutatedPackageJson!).dependencies['new-pkg']).toBe('^2.0.0')
+      expect(result.mutatedLockfile).toContain('new-pkg: 2.0.0')
+    }
+    // The temp copy gets the updated package.json and the branch's manifests.
+    expect(mockWriteFile.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      ['/tmp/ari-lockfile-abc/package.json', expect.stringContaining('"new-pkg": "^2.0.0"')],
+      ['/tmp/ari-lockfile-abc/pnpm-lock.yaml', 'lockfileVersion: 9.0\n'],
+      ['/tmp/ari-lockfile-abc/pnpm-workspace.yaml', 'minimumReleaseAge: 5760\n'],
+    ])
+    expect(mockReadFile).toHaveBeenCalledTimes(1) // only the regenerated lockfile
+    // Resolution only, in the temp dir — never the running install.
+    expect(mockSpawn).toHaveBeenCalledWith(
+      'pnpm',
+      ['install', '--lockfile-only', '--ignore-scripts'],
+      expect.objectContaining({ cwd: '/tmp/ari-lockfile-abc' }),
+    )
+    expect(mockRm).toHaveBeenCalledWith('/tmp/ari-lockfile-abc', { recursive: true, force: true })
+  })
+
+  it('reports a failed resolution and still cleans up', async () => {
+    mockSpawn.mockReturnValue(
+      makeChildProcess({ exitCode: 1, stderrOutput: 'ERR_PNPM_NO_MATURE_MATCHING_VERSION' }),
+    )
+    const result = await installModuleNpmDeps('test-module', { 'new-pkg': '^2.0.0' }, MODULE_DIR, {
+      platform: 'cloudflare',
+      githubConfigured: true,
+      repoFiles: { 'package.json': makeRootPkg({}) },
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toContain('ERR_PNPM_NO_MATURE_MATCHING_VERSION')
+    expect(mockRm).toHaveBeenCalled()
+  })
+
+  it('wraps unexpected file errors', async () => {
+    mockWriteFile
+      .mockResolvedValueOnce(undefined) // package.json
+      .mockRejectedValueOnce(Object.assign(new Error('EACCES: denied'), { code: 'EACCES' }))
+    const result = await installModuleNpmDeps('test-module', { 'new-pkg': '^2.0.0' }, MODULE_DIR, {
+      platform: 'cloudflare',
+      githubConfigured: true,
+      repoFiles: { 'package.json': makeRootPkg({}), 'pnpm-lock.yaml': 'lockfileVersion: 9.0\n' },
+    })
+    expect(result).toEqual({ ok: false, error: 'Failed to update pnpm-lock.yaml: EACCES: denied' })
+    expect(mockSpawn).not.toHaveBeenCalled()
+  })
+
+  it('needs no cleanup when the temp dir could not be created', async () => {
+    mockMkdtemp.mockRejectedValueOnce(new Error('ENOSPC'))
+    const result = await installModuleNpmDeps('test-module', { 'new-pkg': '^2.0.0' }, MODULE_DIR, {
+      platform: 'cloudflare',
+      githubConfigured: true,
+      repoFiles: { 'package.json': makeRootPkg({}) },
+    })
+    expect(result).toEqual({ ok: false, error: 'Failed to update pnpm-lock.yaml: ENOSPC' })
+    expect(mockRm).not.toHaveBeenCalled()
   })
 })

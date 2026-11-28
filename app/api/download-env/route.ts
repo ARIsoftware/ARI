@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { writeFile, copyFile, access } from "fs/promises"
 import path from "path"
 import { requireAdminIfUsersExist } from "@/lib/auth-helpers"
-import { isVercel } from "@/lib/deployment"
+import { isCloudflare, isVercel } from "@/lib/deployment"
 import { checkRateLimit, getClientIp, isSameOriginRequest } from "@/lib/modules/public-route-security"
 import { welcomeEnvSaveRequestSchema, flattenZodErrors } from "@/lib/validation"
 import { renderEnvFile } from "@/lib/env-file"
@@ -33,6 +33,14 @@ export async function POST(request: NextRequest) {
   if (isVercel()) {
     return NextResponse.json(
       { error: "This deployment stores configuration in Vercel environment variables, not .env.local. Use the Vercel setup step in the welcome wizard." },
+      { status: 400 }
+    )
+  }
+  // Cloudflare Containers have an ephemeral disk — config is saved to the
+  // Worker's secrets via /api/setup/cloudflare-configure instead.
+  if (isCloudflare()) {
+    return NextResponse.json(
+      { error: "This deployment stores configuration in Cloudflare Worker secrets, not .env.local. Use the Cloudflare setup step in the welcome wizard." },
       { status: 400 }
     )
   }

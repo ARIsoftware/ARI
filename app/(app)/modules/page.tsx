@@ -34,6 +34,7 @@ import {
 import { LICENSE_CACHE_KEY, LIBRARY_CACHE_KEY, CACHE_TTL } from "@/lib/license-helpers"
 import type { SchemaInstallResult } from "@/lib/modules/schema-installer"
 import { TARGET_EXISTS_CODE, type ConflictType } from "@/lib/modules/install-types"
+import { getPlatformLabel, type DeploymentTarget } from "@/lib/deployment"
 
 // lucide-react dropped its brand icons in 1.0.
 const GithubIcon = ({ className }: { className?: string }) => (
@@ -133,7 +134,8 @@ type InstallProgress = {
   log: string[]      // recent stderr/spawn lines from the installer
   fatalError?: string
   finished?: boolean
-  vercel?: boolean
+  // Installed on a hosted platform (Vercel, Cloudflare): persisted via GitHub.
+  managed?: boolean
   firstRoute?: string
 }
 
@@ -250,7 +252,7 @@ export default function ModulesPage() {
     moduleId: string
     moduleName: string
     moduleDir: string
-    vercel?: boolean
+    managed?: boolean
     githubSync?: { success: boolean; commitSha?: string; error?: string; message?: string } | null
     schemaInstallResult?: {
       status: SchemaStatus
@@ -286,8 +288,10 @@ export default function ModulesPage() {
   const [githubConfig, setGithubConfig] = useState<{ owner?: string; repo?: string; branch?: string } | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [syncResult, setSyncResult] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
-  const [isVercel, setIsVercel] = useState(false)
-  const [showVercelGithubWarning, setShowVercelGithubWarning] = useState(false)
+  const [platform, setPlatform] = useState<DeploymentTarget>('local')
+  const isManaged = platform !== 'local'
+  const platformLabel = getPlatformLabel(platform)
+  const [showManagedGithubWarning, setShowManagedGithubWarning] = useState(false)
 
   // Track original enabled states (from server)
   const [originalStates, setOriginalStates] = useState<Record<string, boolean>>({})
@@ -477,7 +481,7 @@ export default function ModulesPage() {
         if (response.ok) {
           const data = await response.json()
           setGithubConfigured(data.configured)
-          if (data.isVercel) setIsVercel(true)
+          setPlatform(data.platform)
           if (data.configured) {
             setGithubConfig({ owner: data.owner, repo: data.repo, branch: data.branch })
           }
@@ -658,8 +662,8 @@ export default function ModulesPage() {
   const downloadModule = async (mod: UnifiedModule) => {
     if (!mod.libraryModule) return
 
-    if (isVercel && githubConfigured === false) {
-      setShowVercelGithubWarning(true)
+    if (isManaged && githubConfigured === false) {
+      setShowManagedGithubWarning(true)
       return
     }
 
@@ -715,7 +719,10 @@ export default function ModulesPage() {
 
     const finalize = async (event: any) => {
       progress.finished = true
-      progress.vercel = !!event.vercel
+      // The install itself reports where it ran — authoritative even if the
+      // GitHub-sync check above failed or hasn't answered yet.
+      setPlatform(event.platform)
+      progress.managed = event.platform !== 'local'
       progress.firstRoute = event.firstRoute
       // Push the finished state to the overlay so the spinner becomes a
       // checkmark and the header swaps to "Module Installed" *before* we
@@ -729,7 +736,7 @@ export default function ModulesPage() {
         moduleId: mod.id,
         moduleName: sanitizeDisplayName(mod.name),
         moduleDir: event.moduleDir || `modules-custom/${mod.id}`,
-        vercel: !!event.vercel,
+        managed: progress.managed,
         githubSync:
           githubState.status === 'done'
             ? {
@@ -770,7 +777,7 @@ export default function ModulesPage() {
 
       setInstallSuccess(successPayload)
       setSyncResult(null)
-      if (event.vercel) setGithubSyncEnabled(true)
+      if (progress.managed) setGithubSyncEnabled(true)
       sessionStorage.removeItem(LIBRARY_CACHE_KEY)
       await Promise.all([loadInstalledModules(), loadLibrary(false)])
     }
@@ -924,9 +931,9 @@ export default function ModulesPage() {
       return
     }
 
-    // On Vercel without GitHub configured, warn user
-    if (installSuccess?.vercel && !githubConfigured) {
-      setSyncResult({ type: 'error', message: 'GitHub is not configured. This module will not persist after the next Vercel deployment. Configure GITHUB_TOKEN to save modules permanently.' })
+    // On a hosted platform without GitHub configured, warn user
+    if (installSuccess?.managed && !githubConfigured) {
+      setSyncResult({ type: 'error', message: `GitHub is not configured. This module will not persist after the next ${platformLabel} deployment. Configure GITHUB_TOKEN to save modules permanently.` })
       return
     }
 
@@ -1444,14 +1451,14 @@ export default function ModulesPage() {
                         type="checkbox"
                         checked={githubSyncEnabled && !!githubConfigured}
                         onChange={(e) => setGithubSyncEnabled(e.target.checked)}
-                        disabled={!githubConfigured || !!installSuccess?.vercel}
+                        disabled={!githubConfigured || !!installSuccess?.managed}
                         className="mt-1 h-4 w-4 rounded border-gray-300"
                       />
                       <div className="flex-1 text-left">
                         <div className="flex items-center gap-2">
                           <GithubIcon className="h-4 w-4" />
                           <span className="text-sm font-medium">Save to GitHub</span>
-                          {installSuccess?.vercel && (
+                          {installSuccess?.managed && (
                             <Badge variant="outline" className="text-[10px] px-1.5 py-0">Required</Badge>
                           )}
                         </div>
@@ -1461,27 +1468,29 @@ export default function ModulesPage() {
                             <code className="px-1 py-0.5 bg-muted rounded text-[11px]">
                               {githubConfig?.owner}/{githubConfig?.repo}
                             </code>
-                            {installSuccess?.vercel
-                              ? '. This is required on Vercel — modules are not persisted without a GitHub commit.'
+                            {installSuccess?.managed
+                              ? `. This is required on ${platformLabel} — modules are not persisted without a GitHub commit.`
                               : ' for backup and version control.'
                             }
                           </p>
                         ) : (
                           <div className="mt-1 space-y-1">
                             <p className="text-xs text-muted-foreground">
-                              {installSuccess?.vercel
-                                ? 'GitHub sync is required on Vercel to persist modules. Without it, this module will be lost on the next deployment.'
+                              {installSuccess?.managed
+                                ? `GitHub sync is required on ${platformLabel} to persist modules. Without it, this module will be lost on the next deployment.`
                                 : `This module lives in modules-custom/${installSuccess?.moduleId}/ on disk. Optionally save to GitHub for backup and version control.`
                               }
                             </p>
                             <p className="text-xs text-muted-foreground">
-                              {installSuccess?.vercel
+                              {installSuccess?.managed
                                 ? 'Just set '
                                 : 'Set '}
                               <code className="px-1 py-0.5 bg-muted rounded text-[11px]">GITHUB_TOKEN</code>
-                              {installSuccess?.vercel
-                                ? ' in your Vercel environment variables to enable — your repository is detected automatically.'
-                                : ' and your repository details in Settings → Git to enable.'}{' '}
+                              {platform === 'cloudflare'
+                                ? ', GITHUB_REPO_OWNER and GITHUB_REPO_NAME as secrets on your ARI Worker to enable.'
+                                : installSuccess?.managed
+                                  ? ' in your Vercel environment variables to enable — your repository is detected automatically.'
+                                  : ' and your repository details in Settings → Git to enable.'}{' '}
                               <a
                                 href="https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens"
                                 target="_blank"
@@ -1519,18 +1528,20 @@ export default function ModulesPage() {
                     )
                   })()}
 
-                  {/* Vercel rebuilding notice */}
-                  {installSuccess?.vercel && installSuccess?.githubSync?.success === true && (
+                  {/* Hosted-platform rebuilding notice */}
+                  {installSuccess?.managed && installSuccess?.githubSync?.success === true && (
                     <div className="flex items-center gap-3">
                       <div className="h-5 w-5 shrink-0 flex items-center justify-center">
                         <div className="h-2.5 w-2.5 rounded-full bg-blue-500 animate-pulse" />
                       </div>
                       <div className="text-left">
                         <p className="text-sm text-muted-foreground">
-                          Vercel is rebuilding. Module will be ready once Vercel rebuild has completed.
+                          {platformLabel} is rebuilding. Module will be ready once {platformLabel} rebuild has completed.
                         </p>
                         <p className="text-sm text-muted-foreground mt-0.5">
-                          Estimated time 1 to 2 minutes.
+                          {platform === 'cloudflare'
+                            ? 'Estimated time 5 to 15 minutes.'
+                            : 'Estimated time 1 to 2 minutes.'}
                         </p>
                       </div>
                     </div>
@@ -1620,7 +1631,11 @@ export default function ModulesPage() {
                         <p key={name}>{name}@{version}</p>
                       ))}
                     </div>
-                    {isVercel ? (
+                    {platform === 'cloudflare' ? (
+                      <p className="text-xs text-muted-foreground">
+                        On Cloudflare, these packages will be added to your repository&apos;s <code className="px-1 py-0.5 bg-muted rounded">package.json</code> and <code className="px-1 py-0.5 bg-muted rounded">pnpm-lock.yaml</code> via the same GitHub commit as the module files. Cloudflare will rebuild and redeploy automatically.
+                      </p>
+                    ) : isManaged ? (
                       <p className="text-xs text-muted-foreground">
                         On Vercel, these packages will be added to your repository&apos;s <code className="px-1 py-0.5 bg-muted rounded">package.json</code> via the same GitHub commit as the module files. Vercel will auto-deploy.
                       </p>
@@ -1811,12 +1826,38 @@ export default function ModulesPage() {
             </div>
           )}
 
-          {/* Vercel GitHub Warning */}
-          <AlertDialog open={showVercelGithubWarning} onOpenChange={setShowVercelGithubWarning}>
+          {/* Hosted-platform GitHub Warning */}
+          <AlertDialog open={showManagedGithubWarning} onOpenChange={setShowManagedGithubWarning}>
             <AlertDialogContent className="max-w-md">
               <AlertDialogHeader>
                 <AlertDialogTitle>GitHub Token Required</AlertDialogTitle>
                 <AlertDialogDescription asChild>
+                  {platform === 'cloudflare' ? (
+                  <div className="space-y-3">
+                    <p>
+                      Because a Cloudflare container&apos;s disk is wiped on every restart, ARI installs modules by committing them to your GitHub repository — Cloudflare then rebuilds ARI with the module included. For that ARI needs a GitHub token and your repository details.
+                    </p>
+                    <p>
+                      Add these as secrets on your ARI Worker (Workers &amp; Pages → your Worker → Settings → Variables and Secrets). ARI restarts with them automatically:
+                    </p>
+                    <div className="rounded-md bg-muted p-3 text-xs font-mono">
+                      <p>GITHUB_TOKEN</p>
+                      <p>GITHUB_REPO_OWNER</p>
+                      <p>GITHUB_REPO_NAME</p>
+                    </div>
+                    <p>
+                      <a
+                        href="https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-blue-600 hover:underline inline-flex items-center gap-1"
+                      >
+                        Learn how to create a GitHub token
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </p>
+                  </div>
+                  ) : (
                   <div className="space-y-3">
                     <p>
                       Because Vercel&apos;s filesystem is read-only, ARI installs modules by committing them to your GitHub repository — and for that it needs a GitHub token.
@@ -1842,6 +1883,7 @@ export default function ModulesPage() {
                       </a>
                     </p>
                   </div>
+                  )}
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>

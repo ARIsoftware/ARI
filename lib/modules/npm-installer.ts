@@ -5,13 +5,23 @@
  * field into the host project. Called by the module download flow after the
  * zip is extracted and before schema.sql runs.
  *
- * Two execution modes:
- * - Local dev:  spawns `pnpm add <pkg>@<ver> ...` against the project root,
+ * Three execution modes, one per deployment target (lib/deployment.ts):
+ * - local:      spawns `pnpm add <pkg>@<ver> ...` against the project root,
  *               touches importing files to nudge Turbopack's resolution cache.
- * - Vercel:     mutates a copy of root package.json in memory and returns it
+ * - vercel:     mutates a copy of root package.json in memory and returns it
  *               to the caller, which commits it to GitHub alongside the
  *               module files. The next Vercel deploy's `pnpm install` picks
  *               up the new deps.
+ * - cloudflare: same as vercel, plus a regenerated pnpm-lock.yaml (resolved
+ *               with `pnpm install --lockfile-only` in a temp copy of the
+ *               project manifests). The image build runs a frozen-lockfile
+ *               install, so a package.json without its lockfile would fail
+ *               the rebuild.
+ *
+ * On both hosted platforms the manifests come from the GitHub branch the
+ * install is committed to (opts.repoFiles), never from the running server:
+ * its copy predates any install committed since it was built, and merging
+ * into it would roll that install's dependencies back.
  *
  * Conflict policy: if the user's root package.json already has the package
  * at an incompatible range, the install aborts. We do not silently upgrade
@@ -20,7 +30,8 @@
  * Server-side only.
  */
 
-import { readFile, readdir, utimes } from 'fs/promises'
+import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'fs/promises'
+import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawn } from 'child_process'
 import type { Dirent } from 'fs'
@@ -50,13 +61,30 @@ export type NpmInstallResult =
       ok: true
       installed: string[]
       alreadySatisfied: string[]
-      skipped: 'vercel' | 'none' | 'empty'
-      mutatedPackageJson?: string // serialized JSON, only when skipped === 'vercel'
+      skipped: 'vercel' | 'cloudflare' | 'none' | 'empty'
+      // Serialized root package.json, only when skipped is 'vercel' or 'cloudflare'.
+      mutatedPackageJson?: string
+      // Regenerated pnpm-lock.yaml, only when skipped === 'cloudflare'.
+      mutatedLockfile?: string
     }
   | { ok: false; error: string; conflict?: NpmInstallConflict }
 
+/** Repo-root files a hosted install reads from its GitHub branch. */
+export const HOSTED_INSTALL_FILES = [
+  'package.json',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  '.npmrc',
+] as const
+
 type InstallOpts = {
-  isVercel: boolean
+  /** Where ARI runs — see getDeploymentTarget() in lib/deployment.ts. */
+  platform: 'local' | 'vercel' | 'cloudflare'
+  /**
+   * Hosted platforms: HOSTED_INSTALL_FILES as they are at the branch commit
+   * the result will be committed on top of (null = absent from the branch).
+   */
+  repoFiles?: Partial<Record<(typeof HOSTED_INSTALL_FILES)[number], string | null>>
   githubConfigured?: boolean
   onEvent?: (e: NpmInstallEvent) => void
   abortSignal?: AbortSignal
@@ -107,11 +135,18 @@ export async function installModuleNpmDeps(
     return { ok: false, error: validationError }
   }
 
-  if (opts.isVercel && opts.githubConfigured === false) {
+  if (opts.platform === 'vercel' && opts.githubConfigured === false) {
     return {
       ok: false,
       error:
         'Cannot install npm dependencies on Vercel without GitHub configured. Set GITHUB_TOKEN so the updated package.json can be committed to your repository.',
+    }
+  }
+  if (opts.platform === 'cloudflare' && opts.githubConfigured === false) {
+    return {
+      ok: false,
+      error:
+        'Cannot install npm dependencies on Cloudflare without GitHub configured. Set GITHUB_TOKEN, GITHUB_REPO_OWNER and GITHUB_REPO_NAME as Worker secrets so the updated package.json and pnpm-lock.yaml can be committed to your repository.',
     }
   }
 
@@ -143,10 +178,13 @@ async function runInstall(
   opts: InstallOpts,
   startedAt: number
 ): Promise<NpmInstallResult> {
-  const rootPkgPath = join(process.cwd(), 'package.json')
   let rootPkg: any
   try {
-    rootPkg = JSON.parse(await readFile(rootPkgPath, 'utf-8'))
+    rootPkg = JSON.parse(
+      opts.platform === 'local'
+        ? await readFile(join(process.cwd(), 'package.json'), 'utf-8')
+        : requireRepoFile(opts, 'package.json')
+    )
   } catch (err) {
     return { ok: false, error: `Failed to read root package.json: ${(err as Error).message}` }
   }
@@ -197,7 +235,7 @@ async function runInstall(
 
   opts.onEvent?.({ type: 'start', packages: toInstall.map(([n, v]) => `${n}@${v}`) })
 
-  if (opts.isVercel) {
+  if (opts.platform !== 'local') {
     // Mutate package.json in memory; caller commits it to GitHub.
     const merged = { ...rootPkg, dependencies: { ...rootDeps } }
     for (const [name, spec] of toInstall) {
@@ -209,18 +247,35 @@ async function runInstall(
       sortedDeps[k] = merged.dependencies[k]
     }
     merged.dependencies = sortedDeps
+    const mutatedPackageJson = JSON.stringify(merged, null, 2) + '\n'
+
+    if (opts.platform === 'vercel') {
+      opts.onEvent?.({ type: 'done', durationMs: Date.now() - startedAt })
+      return {
+        ok: true,
+        installed: toInstall.map(([n]) => n),
+        alreadySatisfied,
+        skipped: 'vercel',
+        mutatedPackageJson,
+      }
+    }
+
+    const lockResult = await resolveLockfile(mutatedPackageJson, opts)
+    if (!lockResult.ok) return lockResult
     opts.onEvent?.({ type: 'done', durationMs: Date.now() - startedAt })
     return {
       ok: true,
       installed: toInstall.map(([n]) => n),
       alreadySatisfied,
-      skipped: 'vercel',
-      mutatedPackageJson: JSON.stringify(merged, null, 2) + '\n',
+      skipped: 'cloudflare',
+      mutatedPackageJson,
+      mutatedLockfile: lockResult.lockfile,
     }
   }
 
   // Local: spawn pnpm.
-  const spawnResult = await spawnPnpmAdd(toInstall, opts)
+  const addArgs = ['add', ...toInstall.map(([n, v]) => `${n}@${v}`)]
+  const spawnResult = await spawnPnpm(addArgs, process.cwd(), opts)
   if (!spawnResult.ok) return spawnResult
 
   // Touch importing files in the module to nudge Turbopack's resolution cache.
@@ -241,16 +296,55 @@ async function runInstall(
   }
 }
 
-async function spawnPnpmAdd(
-  toInstall: [string, string][],
+function requireRepoFile(opts: InstallOpts, name: 'package.json'): string {
+  const content = opts.repoFiles?.[name]
+  if (!content) throw new Error(`${name} was not read from the GitHub branch`)
+  return content
+}
+
+/** Project files pnpm needs to resolve the lockfile exactly as the image build will. */
+const LOCKFILE_INPUTS = ['pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc'] as const
+
+/**
+ * Resolve pnpm-lock.yaml for an updated package.json without touching the
+ * running install: write the branch's manifests into a temp dir and run
+ * `pnpm install --lockfile-only` there (resolution only — nothing is
+ * downloaded into node_modules and no scripts run). pnpm-workspace.yaml comes
+ * along so minimumReleaseAge, overrides and allowBuilds apply exactly as in
+ * the frozen-lockfile image build.
+ */
+async function resolveLockfile(
+  packageJson: string,
   opts: InstallOpts
-): Promise<NpmInstallResult> {
-  const addArgs = ['add', ...toInstall.map(([n, v]) => `${n}@${v}`)]
+): Promise<{ ok: true; lockfile: string } | { ok: false; error: string }> {
+  let workDir: string | null = null
+  try {
+    workDir = await mkdtemp(join(tmpdir(), 'ari-lockfile-'))
+    await writeFile(join(workDir, 'package.json'), packageJson, 'utf-8')
+    for (const name of LOCKFILE_INPUTS) {
+      const content = opts.repoFiles?.[name]
+      if (content != null) await writeFile(join(workDir, name), content, 'utf-8')
+    }
+    const result = await spawnPnpm(['install', '--lockfile-only', '--ignore-scripts'], workDir, opts)
+    if (!result.ok) return result
+    return { ok: true, lockfile: await readFile(join(workDir, 'pnpm-lock.yaml'), 'utf-8') }
+  } catch (err) {
+    return { ok: false, error: `Failed to update pnpm-lock.yaml: ${(err as Error).message}` }
+  } finally {
+    if (workDir) await rm(workDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+async function spawnPnpm(
+  pnpmArgs: string[],
+  cwd: string,
+  opts: InstallOpts
+): Promise<{ ok: true } | { ok: false; error: string }> {
   // Two strategies, tried in order. On corepack-managed setups (Node 20+
   // default) the `pnpm` shim may not be on PATH; `corepack pnpm ...` works.
   const attempts: { cmd: string; args: string[] }[] = [
-    { cmd: 'pnpm', args: addArgs },
-    { cmd: 'corepack', args: ['pnpm', ...addArgs] },
+    { cmd: 'pnpm', args: pnpmArgs },
+    { cmd: 'corepack', args: ['pnpm', ...pnpmArgs] },
   ]
   let lastError: string | null = null
 
@@ -260,7 +354,7 @@ async function spawnPnpmAdd(
     const result = await new Promise<{ code: number | null; stderr: string; spawnError?: Error }>(
       (resolve) => {
         const child = spawn(cmd, args, {
-          cwd: process.cwd(),
+          cwd,
           env: { ...process.env, CI: '1' },
           shell: process.platform === 'win32',
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -329,7 +423,7 @@ async function spawnPnpmAdd(
     }
 
     if (result.code === 0) {
-      return { ok: true, installed: [], alreadySatisfied: [], skipped: 'none' }
+      return { ok: true }
     }
     lastError = result.stderr.slice(-2000) || `${cmd} exited with code ${result.code}`
     break

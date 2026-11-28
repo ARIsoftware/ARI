@@ -19,9 +19,21 @@ function git(cmd, fallback) {
   }
 }
 
+// Cloudflare Workers Builds builds the image without .git; the build host
+// records the commit in .ari-build-commit first (scripts/workers-ci-skip.mjs).
+function buildCommitFile() {
+  try {
+    return readFileSync(resolve(process.cwd(), ".ari-build-commit"), "utf8").trim().slice(0, 7)
+  } catch {
+    return ""
+  }
+}
+
 const commitSha =
   process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 7) ||
-  git("rev-parse --short HEAD", "unknown")
+  git("rev-parse --short HEAD", "") ||
+  buildCommitFile() ||
+  "unknown"
 
 // Private/loopback IPv4 ranges, as Next's hostname glob patterns (dot-segment
 // wildcards). `./ari start --lan` binds the dev server to 0.0.0.0, and Next

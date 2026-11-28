@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { Client } from 'pg'
 import { requireAdminIfUsersExist } from '@/lib/auth-helpers'
 import {
   checkRateLimit,
@@ -16,10 +15,8 @@ import {
   upsertVercelEnvVars,
   VercelApiError,
 } from '@/lib/vercel/api'
-import { sslConfigFor } from '@/lib/db/pool'
+import { testDatabaseConnection } from '@/lib/setup/db-preflight'
 import { isSetupComplete } from '@/lib/env-registry'
-import { classifyBootstrapError } from '@/lib/setup-error-dictionary'
-import { getPgCode } from '@/lib/db/postgres-error'
 import { VercelConfigureSuccessSchema } from '@/lib/openapi/app-schemas'
 import { registry } from '@/lib/openapi/registry'
 import { ErrorResponseSchema } from '@/lib/openapi/common'
@@ -60,40 +57,6 @@ registry.registerPath({
     },
   },
 })
-
-// Pre-flight the connection string before anything is written to Vercel, so a
-// typo'd DATABASE_URL fails here instead of after a redeploy. One-off client;
-// ssl comes from the same helper the real pool uses (lib/db/pool.ts), so the
-// preflight can't pass under a policy the redeployed app won't apply.
-async function testDatabaseConnection(databaseUrl: string): Promise<string | null> {
-  // Constructor inside the try: a connection string that throws at parse time
-  // must land in the classified-error path below, not escape to the generic
-  // outer 500 handler.
-  let client: Client | null = null
-  try {
-    client = new Client({
-      connectionString: databaseUrl,
-      connectionTimeoutMillis: 8000,
-      ssl: sslConfigFor(databaseUrl),
-    })
-    await client.connect()
-    await client.query('SELECT 1')
-    return null
-  } catch (error) {
-    const explanation = classifyBootstrapError(
-      undefined,
-      error instanceof Error ? error.message : String(error),
-      getPgCode(error),
-    )
-    return `${explanation.title}. ${explanation.summary}`
-  } finally {
-    try {
-      await client?.end()
-    } catch {
-      /* connection never opened */
-    }
-  }
-}
 
 export async function POST(request: NextRequest) {
   if (!checkRateLimit(`vercel-configure:${getClientIp(request)}`, 3)) {

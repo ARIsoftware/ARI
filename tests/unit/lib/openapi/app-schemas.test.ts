@@ -622,12 +622,13 @@ describe('GithubSyncResponseSchema', () => {
 
 describe('GithubSyncStatusSchema', () => {
   it('accepts minimal form', () => {
-    pass(GithubSyncStatusSchema, { configured: false, isVercel: false })
+    pass(GithubSyncStatusSchema, { configured: false, isVercel: false, platform: 'local' })
   })
   it('accepts full form', () => {
     pass(GithubSyncStatusSchema, {
       configured: true,
       isVercel: true,
+      platform: 'vercel',
       owner: 'me',
       repo: 'ari',
       branch: 'main',
@@ -755,6 +756,7 @@ describe('SettingsGithubStatusSchema', () => {
       repoOwner: 'me',
       repoName: 'ari',
       isVercel: false,
+      platform: 'cloudflare',
     })
   })
 })

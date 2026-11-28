@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import path from 'path'
+import { tmpdir } from 'os'
 import { getGitHubConfig, commitModuleToGitHub } from '@/lib/modules/github-sync'
 import { getAuthenticatedUser } from '@/lib/auth-helpers'
 import { requirePermission } from '@/lib/api-helpers'
@@ -13,7 +14,7 @@ import {
 import { registry } from '@/lib/openapi/registry'
 import { DEFAULT_SECURITY, ErrorResponseSchema } from '@/lib/openapi/common'
 import { withApiLogging } from '@/lib/api-logging'
-import { isVercel as isVercelDeployment } from '@/lib/deployment'
+import { getDeploymentTarget, isManagedDeployment, isVercel as isVercelDeployment } from '@/lib/deployment'
 
 registry.registerPath({
   method: 'get',
@@ -71,9 +72,11 @@ async function handlePOST(request: NextRequest) {
     // Validate moduleDir is within expected directories
     const resolvedDir = path.resolve(moduleDir)
     const cwd = process.cwd()
-    const isVercel = isVercelDeployment()
     const isInModulesDir = resolvedDir.startsWith(path.join(cwd, 'modules-core')) || resolvedDir.startsWith(path.join(cwd, 'modules-custom'))
-    const isInTmp = isVercel && resolvedDir.startsWith('/tmp/ari-modules/')
+    // Hosted platforms stage installs in the OS temp dir (see modules/download).
+    const isInTmp =
+      isManagedDeployment() &&
+      resolvedDir.startsWith(path.join(tmpdir(), 'ari-modules') + path.sep)
 
     if (!isInModulesDir && !isInTmp) {
       return NextResponse.json({ error: 'Invalid module directory' }, { status: 400 })
@@ -103,10 +106,10 @@ async function handleGET() {
   }
 
   const config = getGitHubConfig()
-  const isVercel = isVercelDeployment()
   return NextResponse.json({
     configured: !!config,
-    isVercel,
+    isVercel: isVercelDeployment(),
+    platform: getDeploymentTarget(),
     ...(config ? {
       owner: config.owner,
       repo: config.repo,

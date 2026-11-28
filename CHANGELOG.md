@@ -6,6 +6,16 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 ## Unreleased
 
+### Cloudflare
+
+- ARI can now run on Cloudflare. A "Deploy to Cloudflare" button copies ARI into your GitHub account and runs it as a Cloudflare Container (Workers Paid plan required); the `/welcome` wizard then asks for your database, a Cloudflare API token and optionally a GitHub token, saves them as secrets on your Worker, and ARI restarts with them. Local installs and Vercel work exactly as before.
+- Installing a module with npm dependencies on Cloudflare commits an updated `pnpm-lock.yaml` along with `package.json`, so the rebuild that follows doesn't fail on an outdated lockfile.
+- Today's Brief's Google sign-in now returns you to ARI's configured address instead of the server's internal one, which sent you to a dead `0.0.0.0:3000` page on Cloudflare.
+
+### Modules
+
+- On Vercel, installing a module with npm dependencies now adds them to the `package.json` on your GitHub branch instead of the deployment's own copy. Before, a second install made before the first one's rebuild finished removed the first module's dependencies again.
+
 ### Timeline
 
 - The chart now ends five days after your last event instead of drawing empty days all the way to 2040. If today is later than every event, it ends five days after today. Events can still be dated up to Dec 31, 2040; the chart grows when you add a later one.

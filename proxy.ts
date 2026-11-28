@@ -101,7 +101,12 @@ export async function proxy(req: NextRequest) {
   // SETUP MODE: If required config is missing, redirect to welcome wizard
   // Only allow /welcome, the setup APIs, and /api/auth (for post-setup login)
   if (!isSetupComplete()) {
-    const setupApiRoutes = ["/api/download-env", "/api/setup/status", "/api/setup/vercel-configure"]
+    const setupApiRoutes = [
+      "/api/download-env",
+      "/api/setup/status",
+      "/api/setup/vercel-configure",
+      "/api/setup/cloudflare-configure",
+    ]
     const isSetupAllowed = pathname === "/welcome" ||
                            pathname.startsWith("/welcome/") ||
                            pathname === "/setup-error" ||

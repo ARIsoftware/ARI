@@ -117,12 +117,12 @@ export const SaveEnvSuccessSchema = z.object({
 }).openapi('SaveEnvSuccess')
 
 // ────────────────────────────────────────────────────────────
-// /api/setup/status, /api/setup/vercel-configure
+// /api/setup/status, /api/setup/vercel-configure, /api/setup/cloudflare-configure
 // ────────────────────────────────────────────────────────────
 
 export const SetupStatusSchema = z.object({
   setupComplete: z.boolean(),
-  deploymentTarget: z.enum(['local', 'vercel']),
+  deploymentTarget: z.enum(['local', 'vercel', 'cloudflare']),
   dbMode: z.enum(['postgres', 'supabaselocal', 'supabasecloud']),
   // Detail fields are gated: anonymous callers see them only while no user can
   // authenticate (first-run setup); afterwards they're admin-only. `missing`
@@ -137,6 +137,13 @@ export const VercelConfigureSuccessSchema = z.object({
   productionUrl: z.string().nullable(),
   deploymentId: z.string(),
 }).openapi('VercelConfigureSuccess')
+
+export const CloudflareConfigureSuccessSchema = z.object({
+  success: z.literal(true),
+  /** Public URL the restarted container will answer on, e.g. https://ari.you.workers.dev */
+  appUrl: z.string(),
+  workerName: z.string(),
+}).openapi('CloudflareConfigureSuccess')
 
 // ────────────────────────────────────────────────────────────
 // /api/health/* (auth-config, module-status, rls-test, root)
@@ -185,6 +192,7 @@ export const HealthStorageFilesystemSchema = z.object({
   exists: z.boolean().optional(),
   writable: z.boolean().optional(),
   isEphemeral: z.boolean().optional(),
+  platform: z.enum(['local', 'vercel', 'cloudflare']).optional(),
   error: z.string().optional(),
 }).openapi('HealthStorageFilesystem')
 
@@ -381,6 +389,7 @@ export const GithubSyncResponseSchema = z.object({
 export const GithubSyncStatusSchema = z.object({
   configured: z.boolean(),
   isVercel: z.boolean(),
+  platform: z.enum(['local', 'vercel', 'cloudflare']),
   owner: z.string().optional(),
   repo: z.string().optional(),
   branch: z.string().optional(),
@@ -462,6 +471,7 @@ export const SettingsGithubStatusSchema = z.object({
   repoOwner: z.string(),
   repoName: z.string(),
   isVercel: z.boolean(),
+  platform: z.enum(['local', 'vercel', 'cloudflare']),
 }).openapi('SettingsGithubStatus')
 
 export const settingsGithubBodySchema = z.object({

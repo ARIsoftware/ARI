@@ -10,6 +10,7 @@ import { pool } from "@/lib/db/pool"
 import { isMultiUserInstall } from "@/lib/multi-user"
 import { isBootstrapUserCreateAllowed } from "@/lib/auth-bootstrap-gate"
 import { privateNetworkTrustedOrigins, tunnelTrustedOrigins } from "@/lib/auth-origins"
+import { getConfiguredAppUrl } from "@/lib/public-origin"
 import { getAriInstance, tryClaimFirstSigninPing } from "@/lib/telemetry/instance"
 import { sendTvConnect } from "@/lib/telemetry/send-tv-connect"
 import { logActivity } from "@/lib/activity-log"
@@ -95,7 +96,7 @@ const authSecret =
   process.env.BETTER_AUTH_SECRET || randomBytes(32).toString("base64")
 
 export const auth = betterAuth({
-  baseURL: process.env.BETTER_AUTH_URL || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000",
+  baseURL: getConfiguredAppUrl() || "http://localhost:3000",
   secret: authSecret,
   database: pool as any, // Will be null during build, but auth-helpers catches this
   trustedOrigins,

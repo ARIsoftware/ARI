@@ -14,6 +14,7 @@ import { getAuthenticatedUser } from '@/lib/auth-helpers'
 import { getGoogleConfig, buildAuthUrl, OAUTH_STATE_COOKIE } from '@/modules/todays-brief/lib/google'
 import { registry } from '@/lib/openapi/registry'
 import { DEFAULT_SECURITY, UnauthorizedResponse } from '@/lib/openapi/common'
+import { getPublicOrigin } from '@/lib/public-origin'
 
 export const dynamic = 'force-dynamic'
 
@@ -31,11 +32,11 @@ registry.registerPath({
 })
 
 export async function GET(request: NextRequest) {
-  const settingsUrl = new URL('/todays-brief/settings', request.nextUrl.origin)
+  const settingsUrl = new URL('/todays-brief/settings', getPublicOrigin(request))
 
   const { user } = await getAuthenticatedUser()
   if (!user) {
-    return NextResponse.redirect(new URL('/sign-in', request.nextUrl.origin))
+    return NextResponse.redirect(new URL('/sign-in', getPublicOrigin(request)))
   }
 
   const config = getGoogleConfig()
