@@ -1,5 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { getDeploymentTarget, isVercel, getVercelInfo } from '@/lib/deployment'
+import {
+  getDeploymentTarget,
+  isVercel,
+  isCloudflare,
+  isManagedDeployment,
+  getPlatformLabel,
+  getVercelInfo,
+} from '@/lib/deployment'
 
 const VARS = [
   'ARI_DEPLOYMENT_TARGET',
@@ -73,12 +80,57 @@ describe('getDeploymentTarget', () => {
     expect(getDeploymentTarget()).toBe('local')
   })
 
+  it('detects cloudflare only from an explicit ARI_DEPLOYMENT_TARGET=cloudflare', () => {
+    process.env.ARI_DEPLOYMENT_TARGET = 'cloudflare'
+    expect(getDeploymentTarget()).toBe('cloudflare')
+    expect(isCloudflare()).toBe(true)
+    expect(isVercel()).toBe(false)
+  })
+
+  it('explicit ARI_DEPLOYMENT_TARGET=cloudflare overrides Vercel system vars', () => {
+    process.env.ARI_DEPLOYMENT_TARGET = 'cloudflare'
+    process.env.VERCEL = '1'
+    process.env.VERCEL_ENV = 'production'
+    expect(getDeploymentTarget()).toBe('cloudflare')
+    expect(getVercelInfo()).toBeNull()
+  })
+
   it('ignores an unrecognized ARI_DEPLOYMENT_TARGET value', () => {
     process.env.ARI_DEPLOYMENT_TARGET = 'docker'
     expect(getDeploymentTarget()).toBe('local')
     process.env.VERCEL = '1'
     process.env.VERCEL_ENV = 'production'
     expect(getDeploymentTarget()).toBe('vercel')
+  })
+})
+
+describe('isManagedDeployment', () => {
+  it('is false locally and true on Vercel and Cloudflare', () => {
+    expect(isManagedDeployment()).toBe(false)
+
+    process.env.VERCEL = '1'
+    process.env.VERCEL_ENV = 'production'
+    expect(isManagedDeployment()).toBe(true)
+
+    delete process.env.VERCEL
+    delete process.env.VERCEL_ENV
+    process.env.ARI_DEPLOYMENT_TARGET = 'cloudflare'
+    expect(isManagedDeployment()).toBe(true)
+    expect(isCloudflare()).toBe(true)
+  })
+})
+
+describe('getPlatformLabel', () => {
+  it('labels each target', () => {
+    expect(getPlatformLabel('local')).toBe('this machine')
+    expect(getPlatformLabel('vercel')).toBe('Vercel')
+    expect(getPlatformLabel('cloudflare')).toBe('Cloudflare')
+  })
+
+  it('defaults to the detected target', () => {
+    expect(getPlatformLabel()).toBe('this machine')
+    process.env.ARI_DEPLOYMENT_TARGET = 'cloudflare'
+    expect(getPlatformLabel()).toBe('Cloudflare')
   })
 })
 

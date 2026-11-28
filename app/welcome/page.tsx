@@ -27,6 +27,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { StepIndicator } from './components/step-indicator'
+import { CloudflareDeployStep, CLOUDFLARE_CONFIGURING_KEY } from './components/cloudflare-deploy-step'
 import { CodeBlock } from './components/code-block'
 import { renderEnvFile } from '@/lib/env-file'
 import {
@@ -95,6 +96,7 @@ const generateAuthSecret = () => {
 const STEP_ORDER_LOCAL = ['account', 'personal', 'download']
 const STEP_ORDER_CLOUD = ['account', 'personal', 'supabase', 'download']
 const STEP_ORDER_VERCEL = ['account', 'personal', 'vercel-deploy']
+const STEP_ORDER_CLOUDFLARE = ['account', 'personal', 'cloudflare-deploy']
 
 // Read a wizard POST response, returning the parsed body on success or throwing
 // the most specific error message available. The server can return non-JSON on
@@ -134,7 +136,9 @@ export default function WelcomePage() {
   const [currentTab, setCurrentTab] = useState('account')
   const [dbMode, setDbMode] = useState<'postgres' | 'supabaselocal' | 'supabasecloud'>('postgres')
   const [selectedOS, setSelectedOS] = useState<'mac' | 'windows' | 'linux' | null>(null)
-  const [deploymentTarget, setDeploymentTarget] = useState<'local' | 'vercel'>('local')
+  const [deploymentTarget, setDeploymentTarget] = useState<'local' | 'vercel' | 'cloudflare'>('local')
+  // Where the Cloudflare step starts after a reload: mid-restart, or already done.
+  const [cloudflareInitialStatus, setCloudflareInitialStatus] = useState<'idle' | 'waiting' | 'complete'>('idle')
   const [missingConfig, setMissingConfig] = useState<string[]>([])
 
   // Vercel deploy flow state
@@ -195,6 +199,13 @@ export default function WelcomePage() {
       setDeploymentTarget('vercel')
       setVercelDeployStatus('deploying')
       setCurrentTab('vercel-deploy')
+      setShowOnboarding(true)
+    }
+    // ...and for Cloudflare, while the container restarts with its new secrets.
+    if (sessionStorage.getItem(CLOUDFLARE_CONFIGURING_KEY) === '1') {
+      setDeploymentTarget('cloudflare')
+      setCloudflareInitialStatus('waiting')
+      setCurrentTab('cloudflare-deploy')
       setShowOnboarding(true)
     }
   }, [])
@@ -426,7 +437,9 @@ export default function WelcomePage() {
       const data = await res.json()
       setStatusLoadFailed(false)
       if (typeof data.projectDir === 'string') setProjectDir(data.projectDir)
-      if (data.deploymentTarget === 'vercel') setDeploymentTarget('vercel')
+      if (data.deploymentTarget === 'vercel' || data.deploymentTarget === 'cloudflare') {
+        setDeploymentTarget(data.deploymentTarget)
+      }
       if (Array.isArray(data.missing)) setMissingConfig(data.missing)
 
       // Use ARI_DB_MODE from server (auto-detected for legacy installs)
@@ -443,10 +456,16 @@ export default function WelcomePage() {
         setCurrentTab('vercel-deploy')
         setShowOnboarding(true)
       }
+      if (data.setupComplete && data.deploymentTarget === 'cloudflare') {
+        sessionStorage.removeItem(CLOUDFLARE_CONFIGURING_KEY)
+        setCloudflareInitialStatus('complete')
+        setCurrentTab('cloudflare-deploy')
+        setShowOnboarding(true)
+      }
     } catch {
-      // Without the status the wizard can't tell local from Vercel — surface a
-      // retry instead of silently defaulting to the local flow, which is a
-      // dead end on Vercel (its Save endpoint 400s there).
+      // Without the status the wizard can't tell local from Vercel/Cloudflare —
+      // surface a retry instead of silently defaulting to the local flow, which
+      // is a dead end there (its Save endpoint 400s).
       setStatusLoadFailed(true)
     }
   }
@@ -599,13 +618,15 @@ export default function WelcomePage() {
     setShowOnboarding(true)
   }
 
-  const showSupabaseStep = deploymentTarget !== 'vercel' && dbMode === 'supabasecloud'
+  const showSupabaseStep = deploymentTarget === 'local' && dbMode === 'supabasecloud'
   const stepOrder =
     deploymentTarget === 'vercel'
       ? STEP_ORDER_VERCEL
-      : showSupabaseStep
-        ? STEP_ORDER_CLOUD
-        : STEP_ORDER_LOCAL
+      : deploymentTarget === 'cloudflare'
+        ? STEP_ORDER_CLOUDFLARE
+        : showSupabaseStep
+          ? STEP_ORDER_CLOUD
+          : STEP_ORDER_LOCAL
 
   const goToPreviousStep = () => {
     const idx = stepOrder.indexOf(currentTab)
@@ -995,7 +1016,9 @@ export default function WelcomePage() {
                     Set up your sign-in credentials.{' '}
                     {deploymentTarget === 'vercel'
                       ? 'These are stored securely in your Vercel project and used to create your admin account on first sign-in.'
-                      : 'These will be saved to your environment file and used to create your admin account on first run.'}
+                      : deploymentTarget === 'cloudflare'
+                        ? 'These are stored securely as secrets on your Cloudflare Worker and used to create your admin account on first sign-in.'
+                        : 'These will be saved to your environment file and used to create your admin account on first run.'}
                   </p>
                 </div>
 
@@ -2751,6 +2774,30 @@ export default function WelcomePage() {
                     )}
                 </div>
               </div>
+            )}
+
+            {/* Cloudflare Deploy Tab (Cloudflare installs only — replaces the Save step) */}
+            {currentTab === 'cloudflare-deploy' && (
+              <CloudflareDeployStep
+                // Remount when a reload restores a later stage (initialStatus is
+                // only read on mount).
+                key={cloudflareInitialStatus}
+                databaseUrl={formData.databaseUrl}
+                onDatabaseUrlChange={(value) =>
+                  setFormData((prev) => ({ ...prev, databaseUrl: value }))
+                }
+                betterAuthSecret={formData.betterAuthSecret}
+                onRegenerateAuthSecret={() =>
+                  setFormData((prev) => ({ ...prev, betterAuthSecret: generateAuthSecret() }))
+                }
+                adminEmail={formData.adminEmail || profileData.email}
+                adminPassword={formData.adminPassword}
+                adminCredsValid={adminCredsValid}
+                needsDatabaseUrl={needsDatabaseUrl}
+                needsAuthSecret={needsAuthSecret}
+                initialStatus={cloudflareInitialStatus}
+                onBack={goToPreviousStep}
+              />
             )}
 
             {/* Download Tab */}

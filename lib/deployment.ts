@@ -1,21 +1,29 @@
 /**
  * Deployment-environment detection.
  *
- * ARI can run locally (config persisted in .env.local) or on Vercel (config
- * persisted in the Vercel project's environment variables). Everything that
- * needs to branch on "where am I running" calls these helpers — never inspect
- * process.env.VERCEL directly in app code, so future targets (docker, etc.)
- * only need changes here.
+ * ARI runs in one of three places:
+ * - local: config persisted in .env.local, writable disk, modules installed in place.
+ * - vercel: config in the Vercel project's environment variables, read-only disk.
+ * - cloudflare: Cloudflare Containers. Config in the Worker's secrets, ephemeral
+ *   disk (wiped whenever the container stops). Not to be confused with the
+ *   Cloudflare Quick Tunnel (`./ari start --tunnel`), which is a local install.
+ *
+ * Everything that needs to branch on "where am I running" calls these helpers —
+ * never inspect process.env.VERCEL (or any platform variable) directly in app
+ * code, so adding a target only needs changes here.
  */
 
-export type DeploymentTarget = 'local' | 'vercel'
+export type DeploymentTarget = 'local' | 'vercel' | 'cloudflare'
 
 export function getDeploymentTarget(): DeploymentTarget {
   // Explicit override wins — lets a non-Vercel host opt into Vercel-style
   // behavior, or a local machine whose .env.local carries Vercel vars (e.g.
   // from `vercel env pull`) force ARI_DEPLOYMENT_TARGET=local to opt out.
+  // Cloudflare is only ever detected this way: the Worker in front of the
+  // container always sets ARI_DEPLOYMENT_TARGET=cloudflare
+  // (lib/cloudflare/container-proxy.ts).
   const explicit = process.env.ARI_DEPLOYMENT_TARGET
-  if (explicit === 'vercel' || explicit === 'local') {
+  if (explicit === 'vercel' || explicit === 'local' || explicit === 'cloudflare') {
     return explicit
   }
 
@@ -38,6 +46,31 @@ export function getDeploymentTarget(): DeploymentTarget {
 
 export function isVercel(): boolean {
   return getDeploymentTarget() === 'vercel'
+}
+
+export function isCloudflare(): boolean {
+  return getDeploymentTarget() === 'cloudflare'
+}
+
+/**
+ * True on hosted platforms (Vercel, Cloudflare): configuration lives in the
+ * platform's environment variables, the local disk does not persist, and
+ * modules are installed by committing them to the GitHub repo the platform
+ * builds from. False on a local install.
+ */
+export function isManagedDeployment(): boolean {
+  return getDeploymentTarget() !== 'local'
+}
+
+const PLATFORM_LABELS: Record<DeploymentTarget, string> = {
+  local: 'this machine',
+  vercel: 'Vercel',
+  cloudflare: 'Cloudflare',
+}
+
+/** Human-readable name of where ARI runs, for UI and error copy. */
+export function getPlatformLabel(target: DeploymentTarget = getDeploymentTarget()): string {
+  return PLATFORM_LABELS[target]
 }
 
 export interface VercelInfo {

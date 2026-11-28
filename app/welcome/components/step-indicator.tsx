@@ -7,7 +7,7 @@ interface StepIndicatorProps {
   currentStep: string
   onStepClick: (step: string) => void
   showSupabaseStep?: boolean
-  deploymentTarget?: "local" | "vercel"
+  deploymentTarget?: "local" | "vercel" | "cloudflare"
 }
 
 const BASE_STEPS = [
@@ -27,6 +27,12 @@ const STEPS_VERCEL = [
   { id: "account", label: "Account" },
   { id: "personal", label: "Personal" },
   { id: "vercel-deploy", label: "Deploy" },
+]
+
+const STEPS_CLOUDFLARE = [
+  { id: "account", label: "Account" },
+  { id: "personal", label: "Personal" },
+  { id: "cloudflare-deploy", label: "Deploy" },
 ]
 
 // Icon components that accept className for dynamic sizing
@@ -52,6 +58,12 @@ const ResendIcon = ({ className }: { className?: string }) => (
 const VercelIcon = ({ className }: { className?: string }) => (
   <svg viewBox="0 0 24 24" fill="currentColor" className={className}>
     <path d="M24 22.525H0l12-21.05 12 21.05z" />
+  </svg>
+)
+
+const CloudIcon = ({ className }: { className?: string }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
   </svg>
 )
 
@@ -84,12 +96,20 @@ const STEP_ICONS: Record<string, React.ComponentType<{ className?: string }>> = 
   resend: ResendIcon,
   vercel: VercelIcon,
   "vercel-deploy": VercelIcon,
+  "cloudflare-deploy": CloudIcon,
   download: DownloadIcon,
   install: Database,
 }
 
 export function StepIndicator({ currentStep, onStepClick, showSupabaseStep, deploymentTarget }: StepIndicatorProps) {
-  const steps = deploymentTarget === "vercel" ? STEPS_VERCEL : showSupabaseStep ? STEPS_WITH_SUPABASE : BASE_STEPS
+  const steps =
+    deploymentTarget === "vercel"
+      ? STEPS_VERCEL
+      : deploymentTarget === "cloudflare"
+        ? STEPS_CLOUDFLARE
+        : showSupabaseStep
+          ? STEPS_WITH_SUPABASE
+          : BASE_STEPS
   return (
     <div className="mb-8 flex items-center justify-between">
       {steps.map((step, index) => {

@@ -22,6 +22,7 @@ import { DEFAULT_SECURITY, UnauthorizedResponse } from '@/lib/openapi/common'
 import { todaysBriefGoogleTokens } from '@/lib/db/schema'
 import { eq } from 'drizzle-orm'
 import { encrypt, decrypt } from '@/lib/crypto'
+import { getPublicOrigin } from '@/lib/public-origin'
 
 export const dynamic = 'force-dynamic'
 
@@ -39,7 +40,7 @@ registry.registerPath({
 })
 
 export async function GET(request: NextRequest) {
-  const settingsUrl = new URL('/todays-brief/settings', request.nextUrl.origin)
+  const settingsUrl = new URL('/todays-brief/settings', getPublicOrigin(request))
   const fail = (reason: string) => {
     settingsUrl.searchParams.set('google_error', reason)
     const res = NextResponse.redirect(settingsUrl)
@@ -49,7 +50,7 @@ export async function GET(request: NextRequest) {
 
   const { user, withRLS } = await getAuthenticatedUser()
   if (!user || !withRLS) {
-    return NextResponse.redirect(new URL('/sign-in', request.nextUrl.origin))
+    return NextResponse.redirect(new URL('/sign-in', getPublicOrigin(request)))
   }
 
   const params = request.nextUrl.searchParams

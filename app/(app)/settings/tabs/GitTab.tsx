@@ -20,6 +20,7 @@ export function GitTab(): React.ReactElement {
   const [clearTokenOnSave, setClearTokenOnSave] = useState(false)
   const [tokenDirty, setTokenDirty] = useState(false)
   const [isVercelDeployment, setIsVercelDeployment] = useState(false)
+  const [isCloudflareDeployment, setIsCloudflareDeployment] = useState(false)
 
   const TOKEN_MASK = "••••••••••••••"
 
@@ -32,6 +33,7 @@ export function GitTab(): React.ReactElement {
         setGithubRepoOwner(data.repoOwner ?? "")
         setGithubRepoName(data.repoName ?? "")
         setIsVercelDeployment(!!data.isVercel)
+        setIsCloudflareDeployment(data.platform === "cloudflare")
       }
     } catch (err) {
       console.error("Failed to load GitHub config:", err)
@@ -140,6 +142,82 @@ export function GitTab(): React.ReactElement {
         <Card>
           <CardContent className="py-8">
             <p className="text-sm text-muted-foreground">Loading GitHub configuration...</p>
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
+  if (isCloudflareDeployment) {
+    // Mirrors getGitHubConfig(): Cloudflare has no VERCEL_GIT_* fallback, so
+    // sync needs the token AND the repository secrets.
+    const cloudflareSyncReady = hasToken && !!githubRepoOwner && !!githubRepoName
+    return (
+      <div className="space-y-6">
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <GitBranch className="h-5 w-5" />
+              Enable GitHub Sync <span className="text-sm font-normal text-muted-foreground">(optional)</span>
+            </CardTitle>
+            <CardDescription>
+              When you install new modules from the Module Library, ARI commits them to the GitHub
+              repository your Cloudflare deployment builds from, and Cloudflare rebuilds ARI with them
+              included. This needs a Personal Access Token and your repository details, stored as secrets
+              on your ARI Worker.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <div
+              className={`rounded-xl border p-4 ${cloudflareSyncReady ? "border-green-600/40 bg-green-500/5" : ""}`}
+            >
+              <p className="text-sm">
+                <strong className="text-foreground">Status:</strong>{" "}
+                {cloudflareSyncReady ? (
+                  <span className="text-green-600">
+                    GitHub Sync is enabled for {githubRepoOwner}/{githubRepoName}.
+                  </span>
+                ) : hasToken ? (
+                  <span className="text-muted-foreground">
+                    GITHUB_TOKEN is set, but GITHUB_REPO_OWNER and GITHUB_REPO_NAME are missing — GitHub
+                    Sync stays off until both are added.
+                  </span>
+                ) : (
+                  <span className="text-muted-foreground">
+                    GITHUB_TOKEN is not set — module installs that need to write to your repository will
+                    fail until you add it.
+                  </span>
+                )}
+              </p>
+            </div>
+
+            {tokenInstructions}
+
+            <div className="rounded-xl border p-4 space-y-3">
+              <p className="text-sm font-semibold">Add the secrets to Cloudflare:</p>
+              <ol className="list-decimal list-inside space-y-2 text-sm text-muted-foreground leading-relaxed">
+                <li>
+                  In the Cloudflare dashboard, open{" "}
+                  <strong className="text-foreground">
+                    Workers &amp; Pages → your ARI Worker → Settings → Variables and Secrets
+                  </strong>
+                </li>
+                <li>
+                  Add secrets named{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">GITHUB_TOKEN</code>,{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">GITHUB_REPO_OWNER</code>{" "}
+                  and{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">GITHUB_REPO_NAME</code>
+                </li>
+                <li>
+                  ARI restarts with the new secrets automatically on the next request
+                </li>
+              </ol>
+              <p className="text-sm text-muted-foreground leading-relaxed">
+                The container&apos;s disk is wiped on every restart, so the token can&apos;t be saved from
+                this page — it must live in the Worker&apos;s secrets.
+              </p>
+            </div>
           </CardContent>
         </Card>
       </div>

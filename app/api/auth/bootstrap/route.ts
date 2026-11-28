@@ -8,7 +8,7 @@ import { setupSql } from "@/lib/db/setup-sql"
 import { ensureAppRole } from "@/lib/db/app-role"
 import { upsertEnvVars } from "@/lib/env-file"
 import { checkRateLimit, getClientIp, isSameOriginRequest } from "@/lib/modules/public-route-security"
-import { isVercel } from "@/lib/deployment"
+import { getPlatformLabel, isManagedDeployment } from "@/lib/deployment"
 import { getPgCode } from "@/lib/db/postgres-error"
 import { safeErrorResponse } from "@/lib/api-error"
 import { BootstrapStatusSchema } from "@/lib/openapi/app-schemas"
@@ -47,11 +47,12 @@ const BOOTSTRAP_LOCK_KEY = 9173451
 // (read-only FS, permissions) must never block the bootstrap response.
 async function clearFirstRunAdminCredentials(): Promise<void> {
   try {
-    // On Vercel the credentials live in the project's env vars, not a file —
-    // there's nothing writable to clear. Drop them from this lambda's env
-    // (best-effort) and rely on bootstrap ignoring them once a user exists.
-    // The user may delete ARI_FIRST_RUN_ADMIN_* in the Vercel dashboard.
-    if (isVercel()) {
+    // On Vercel and Cloudflare the credentials live in the platform's env
+    // vars / Worker secrets, not a file — there's nothing writable to clear.
+    // Drop them from this process's env (best-effort) and rely on bootstrap
+    // ignoring them once a user exists. The user may delete
+    // ARI_FIRST_RUN_ADMIN_* in the platform dashboard.
+    if (isManagedDeployment()) {
       delete process.env.ARI_FIRST_RUN_ADMIN_EMAIL
       delete process.env.ARI_FIRST_RUN_ADMIN_PASSWORD
       delete process.env.ARI_FIRST_RUN_ISSUED_AT
@@ -160,21 +161,21 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ status: schemaPresent ? "no_users" : "installed" })
     }
 
-    // On Vercel the one-shot credentials can't be deleted after use (the
-    // project env isn't writable without a token), so wizard-stamped
+    // On Vercel and Cloudflare the one-shot credentials can't be deleted after
+    // use (the platform env isn't writable without a token), so wizard-stamped
     // credentials expire instead: /welcome writes ARI_FIRST_RUN_ISSUED_AT and
     // anything older than the TTL is ignored — pointing DATABASE_URL at a
     // fresh database months later must not silently re-create an admin with
     // the original setup password. Credentials WITHOUT a stamp (set by hand
-    // for a manual Vercel deployment) keep the documented behavior; the docs
+    // for a manual deployment) keep the documented behavior; the docs
     // advise deleting them after first sign-in.
     const issuedAtRaw = process.env.ARI_FIRST_RUN_ISSUED_AT
-    if (isVercel() && issuedAtRaw) {
+    if (isManagedDeployment() && issuedAtRaw) {
       const FIRST_RUN_CREDENTIAL_TTL_MS = 24 * 60 * 60 * 1000
       const issuedAt = Number(issuedAtRaw)
       if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > FIRST_RUN_CREDENTIAL_TTL_MS) {
         console.warn(
-          "Bootstrap: ignoring expired ARI_FIRST_RUN_ADMIN_* credentials (stamped more than 24h ago). Delete them in the Vercel dashboard; set fresh values to bootstrap a new admin.",
+          `Bootstrap: ignoring expired ARI_FIRST_RUN_ADMIN_* credentials (stamped more than 24h ago). Delete them in the ${getPlatformLabel()} dashboard; set fresh values to bootstrap a new admin.`,
         )
         return NextResponse.json({ status: schemaPresent ? "no_users" : "installed" })
       }

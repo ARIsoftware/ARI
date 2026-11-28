@@ -1343,7 +1343,9 @@ export default function DatabaseTestPage() {
           updateStorageResult(fsTestName, {
             status: data.isEphemeral ? 'warning' : 'success',
             message: data.isEphemeral
-              ? `${data.basePath} — exists & writable, but Vercel filesystem is ephemeral and won't persist between requests`
+              ? data.platform === 'cloudflare'
+                ? `${data.basePath} — exists & writable, but the Cloudflare container's disk is ephemeral and is wiped whenever the container restarts`
+                : `${data.basePath} — exists & writable, but Vercel filesystem is ephemeral and won't persist between requests`
               : `${data.basePath} — exists & writable`,
             data,
           })

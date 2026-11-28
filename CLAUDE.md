@@ -423,7 +423,7 @@ Modules can add quick access icons to the global top navigation bar by configuri
 }
 ```
 
-Modules can declare runtime npm packages in `module.json` under `npmDependencies` (same shape as `package.json` `dependencies`). When the user installs the module from `/modules`, the install API auto-runs `pnpm add` for them locally (or merges them into root `package.json` + commits via GitHub on Vercel). Version conflicts with existing root deps abort the install safely. For modules added to `modules-custom/` by hand (not via `/modules`), `./ari start` syncs their `npmDependencies` into root `package.json` automatically before installing (conflicts warn, never block startup); `./ari fix-deps` runs the same sync explicitly. See `/docs/MODULES.md` for full behavior.
+Modules can declare runtime npm packages in `module.json` under `npmDependencies` (same shape as `package.json` `dependencies`). When the user installs the module from `/modules`, the install API auto-runs `pnpm add` for them locally (or, on Vercel and Cloudflare, merges them into the root `package.json` read from the GitHub branch — never the running deployment's older copy — and commits on top of that exact commit). Version conflicts with existing root deps abort the install safely. For modules added to `modules-custom/` by hand (not via `/modules`), `./ari start` syncs their `npmDependencies` into root `package.json` automatically before installing (conflicts warn, never block startup); `./ari fix-deps` runs the same sync explicitly. See `/docs/MODULES.md` for full behavior.
 
 For full module documentation, see `/docs/MODULES.md`.
 
@@ -634,9 +634,13 @@ pnpm typecheck       # tsc --noEmit
 
 ## Deployment
 
+### Deployment targets
+
+ARI runs in three places, detected by `getDeploymentTarget()` in `lib/deployment.ts` (the single source of truth): `local`, `vercel` and `cloudflare` (Cloudflare Containers — not the `./ari start --tunnel` Quick Tunnel, which is a local install). Branch on target only through its helpers: `isVercel()`, `isCloudflare()`, `isManagedDeployment()` (true on Vercel and Cloudflare: config lives in platform env vars, the disk doesn't persist, modules install via a GitHub commit) and `getPlatformLabel()` for copy. **Any change to deployment behaviour must keep all three working**, with tests for each; Vercel's behaviour must not change as a side effect of Cloudflare work.
+
 ### Vercel Deployment (Deploy Button)
 
-The README carries a zero-prompt Deploy Button (`https://vercel.com/new/clone?repository-url=...` with no `env` param). The flow:
+A zero-prompt Vercel Deploy Button (`https://vercel.com/new/clone?repository-url=...` with no `env` param) starts this flow (the README no longer carries the badge):
 
 1. One-click deploy — the app builds and boots with **no env vars at all** (the prebuild test-report step is skipped when `VERCEL` is set; the DB pool is null-safe).
 2. First visit lands on `/welcome` (middleware setup mode: `isSetupComplete()` from `lib/env-registry.ts` is false). The wizard fetches `GET /api/setup/status` and branches to the Vercel step order (`account` → `personal` → `vercel-deploy`).
@@ -648,10 +652,25 @@ Key building blocks:
 - `lib/deployment.ts` — `getDeploymentTarget()` / `isVercel()` / `getVercelInfo()`. **Never check `process.env.VERCEL` directly in app code**; call these helpers.
 - `lib/env-registry.ts` — canonical env-var registry; `isSetupComplete()` / `getMissingRequiredConfig()` are the single source of truth for setup mode (middleware + auth-helpers use them).
 - `lib/vercel/api.ts` — server-only Vercel REST client (token verification, team-aware project resolution, env upsert, redeploy).
-- Env-file writers (`/api/download-env`, `/api/settings/github` POST) return 400 on Vercel (read-only filesystem); bootstrap's cred-strip skips file I/O on Vercel.
+- Env-file writers (`/api/download-env`, `/api/settings/github` POST) return 400 on Vercel and Cloudflare (no persistent filesystem); bootstrap's cred-strip skips file I/O there (`isManagedDeployment()`).
 - Never overwrite an existing `BETTER_AUTH_SECRET` — it derives the AES key for stored API keys (`lib/crypto.ts`).
 
 Notes: preview deployments share the production `DATABASE_URL` (env target `production`+`preview`); filesystem storage doesn't persist on Vercel (configure `ARI_STORAGE_PROVIDER`, see Settings → Storage); module installs on Vercel additionally need `GITHUB_TOKEN` — collected as an optional field in the setup wizard, or set later in the dashboard (owner/repo/branch come from `VERCEL_GIT_*`).
+
+### Cloudflare Deployment (Deploy Button)
+
+The "Deploy to Cloudflare" button (`https://deploy.workers.cloudflare.com/?url=https://github.com/ARIsoftware/ARI`) copies the repo into the user's GitHub account and connects Workers Builds, which runs `wrangler deploy` on every push to the production branch. **Requires the Workers Paid plan** (Containers aren't available on Free).
+
+How it runs:
+
+- `wrangler.jsonc` (repo root) declares a Worker (`cloudflare/worker.ts`), one Durable Object class `AriContainer` and a container image built from the root `Dockerfile` (`scheduling_policy: "durable_object"` — immutable once deployed; `default` is deprecated). The DO uses the `ctx.container` API, not the deprecated `@cloudflare/containers` package. `vars` holds only `ARI_DEPLOYMENT_TARGET=cloudflare` and `ARI_CONTAINER_INSTANCE` (default `basic`); everything else is a Worker **secret** — never add a secret's name under `vars` (a deploy would replace the secret).
+- Every request goes Worker → `getByName('ari')` (a single container: ARI keeps per-process state) → `next start` on port 3000. The logic lives in `lib/cloudflare/` (unit-tested, inside the coverage ratchet; Web APIs only, relative imports — wrangler bundles it): `container-controller.ts` starts the container with `enableInternet: true` and the Worker's string bindings as env, waits until it answers, restores the inactivity timeout + `monitor()` after a DO restart, and **restarts the container when it is stale** — a new image (module-install rebuild) or a changed hash of its env + instance size (secret change, new `ARI_CONTAINER_INSTANCE`); a running process keeps its startup env, size and image otherwise. A failed staleness check is retried on the next request. `container-proxy.ts` forwards requests keeping the public host, sets `X-Forwarded-Host/Proto`, and **overwrites `X-Real-IP`/`X-Forwarded-For` with `CF-Connecting-IP`** — the container is reachable only through the Worker, so `getClientIp` trusts those headers on this target.
+- `cloudflare/` has its own tsconfig (hand-written Workers types in `cloudflare/workers-env.d.ts`, no extra dependency) and is excluded from the root one; `pnpm typecheck` checks both.
+- Build: the button pre-fills `pnpm run build`, so `scripts/workers-ci-skip.mjs` turns `prebuild`/`build` into no-ops when `WORKERS_CI=1` — the real build runs inside the Docker image (`ARI_SKIP_TEST_REPORT=1`, `NEXT_PUBLIC_APP_URL` deliberately unset at build so it's read at runtime).
+
+Setup flow: the first visit lands on `/welcome` → `account` → `personal` → `cloudflare-deploy` (`app/welcome/components/cloudflare-deploy-step.tsx`). It collects `DATABASE_URL` (Supabase: session pooler or direct URL, not the 6543 transaction pooler — bootstrap holds a session-level advisory lock), an auto-generated `BETTER_AUTH_SECRET`, a Cloudflare **user** API token (account-owned `cfat_` tokens are rejected: the Builds API needs a user token; permissions Workers Scripts Edit, Account Settings Read, Workers CI Read) and an optional GitHub token. `POST /api/setup/cloudflare-configure` (`lib/cloudflare/api.ts`) finds the Worker from the `<worker>.<subdomain>.workers.dev` host and passes only when the token's account owns that subdomain (an optional account ID only skips listing accounts) — setup is refused on a custom domain, where nothing proves the token owns this Worker, so the public route can't be turned into a DB-probing oracle. Then it pre-checks the DB, reads the build repo from Workers Builds, and writes all secrets in one `PATCH …/secrets-bulk` call (one Worker version). The app URL is always `https://` — `proxy.ts` reads only the `__Secure-` session cookie in production. The DO picks the new secrets up (an active DO can take up to ~5 minutes), restarts the container, and the wizard's poll of `/api/setup/status` flips to `setupComplete`.
+
+Modules install through the same GitHub-commit path as Vercel; on Cloudflare the commit also carries a regenerated `pnpm-lock.yaml` (`pnpm install --lockfile-only` in a temp copy), because the image build installs with a frozen lockfile. Storage must be R2 (`ARI_STORAGE_PROVIDER=r2` + `ARI_R2_*` as Worker secrets). Absolute redirects in route handlers must use `getPublicOrigin()` (`lib/public-origin.ts`): under `next start` `request.nextUrl.origin` is the bind address (`http://0.0.0.0:3000`), not the public URL (it stays the request origin on Vercel). Today's Brief's Google OAuth routes in `modules-core` use it — a maintainer-approved exception to the no-core-edits rule.
 
 ### Manual Vercel Deployment
 1. Connect GitHub repository

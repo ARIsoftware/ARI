@@ -3,7 +3,7 @@
  *
  * Single source of truth for:
  *   - which vars are REQUIRED for ARI to be considered "set up"
- *   - which vars are sensitive (drives Vercel env-var type on cloud installs)
+ *   - which vars are sensitive (drives Vercel env-var type on Vercel installs)
  *   - human-readable descriptions (setup UI, diagnostics)
  *
  * Setup detection (`isSetupComplete` / `getMissingRequiredConfig`) is derived
@@ -51,7 +51,8 @@ export const ENV_REGISTRY: readonly EnvVarSpec[] = [
     required: false,
     sensitive: false,
     group: 'app',
-    description: 'Public app URL (build-time inlined into the client bundle)',
+    description:
+      'Public app URL (inlined into the bundles when set at build time; read at runtime otherwise, as on Cloudflare)',
   },
   {
     key: 'ARI_DB_MODE',
@@ -97,7 +98,15 @@ export const ENV_REGISTRY: readonly EnvVarSpec[] = [
     sensitive: false,
     group: 'first-run',
     description:
-      'Epoch-ms stamp written with the one-shot admin credentials on Vercel; bootstrap ignores stamped credentials older than 24h',
+      'Epoch-ms stamp written with the one-shot admin credentials on Vercel and Cloudflare; bootstrap ignores stamped credentials older than 24h',
+  },
+  {
+    key: 'ARI_DEPLOYMENT_TARGET',
+    required: false,
+    sensitive: false,
+    group: 'app',
+    description:
+      'Where ARI runs: local | vercel | cloudflare. Vercel is detected automatically and Cloudflare sets it from the Worker; set it by hand only to override detection (lib/deployment.ts)',
   },
   {
     key: 'ARI_TRUST_PROXY',
@@ -120,7 +129,8 @@ export const ENV_REGISTRY: readonly EnvVarSpec[] = [
     required: false,
     sensitive: true,
     group: 'integrations',
-    description: 'GitHub token used to persist module installs on Vercel (read-only filesystem)',
+    description:
+      'GitHub token used to persist module installs on Vercel and Cloudflare (no persistent filesystem)',
   },
 ] as const
 

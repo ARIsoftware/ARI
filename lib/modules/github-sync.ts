@@ -101,12 +101,46 @@ function collectFiles(dir: string, basePath: string = ''): { path: string; conte
   return files
 }
 
+/** A branch's HEAD commit and its tree: what an install reads from and commits on top of. */
+export type BranchSnapshot = { currentSha: string; baseTreeSha: string }
+
 /** Get current HEAD SHA and base tree SHA for a branch. */
-async function getHeadAndTree(config: GitHubConfig) {
+export async function getBranchSnapshot(config: GitHubConfig): Promise<BranchSnapshot> {
   const ref = await githubApi(`/git/ref/heads/${config.branch}`, config)
   const currentSha = ref.object.sha
   const currentCommit = await githubApi(`/git/commits/${currentSha}`, config)
   return { currentSha, baseTreeSha: currentCommit.tree.sha }
+}
+
+/**
+ * Read repo-root text files as they are at commit `ref`; a missing file is
+ * null. Uses the raw media type: the JSON contents API omits files over 1 MB,
+ * and pnpm-lock.yaml can be that large.
+ */
+export async function readRepoFiles(
+  config: GitHubConfig,
+  paths: readonly string[],
+  ref: string
+): Promise<Record<string, string | null>> {
+  const entries = await Promise.all(
+    paths.map(async (filePath) => {
+      const encodedPath = filePath.split('/').map(encodeURIComponent).join('/')
+      const url = `https://api.github.com/repos/${config.owner}/${config.repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`
+      const response = await fetch(url, {
+        headers: {
+          'Authorization': `Bearer ${config.token}`,
+          'Accept': 'application/vnd.github.raw+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      })
+      if (response.status === 404) return [filePath, null] as const
+      if (!response.ok) {
+        throw new Error(`GitHub API error reading ${filePath}: ${response.status} ${response.statusText}`)
+      }
+      return [filePath, await response.text()] as const
+    })
+  )
+  return Object.fromEntries(entries)
 }
 
 /** Create a new tree, commit it, and update the branch ref. Returns the new commit SHA. */
@@ -154,13 +188,18 @@ export type ExtraCommitFile = {
  * @param config - GitHub configuration
  * @param extraFiles - Optional repo-root-relative files to include in the
  *                    same commit (e.g. an updated `package.json`).
+ * @param base - The snapshot the extra files were derived from. The commit
+ *               goes on top of it, and the branch update (never forced) is
+ *               refused if the branch moved since — so a concurrent change to
+ *               package.json can't be overwritten. Defaults to the current HEAD.
  * @returns Commit result with sha and file count (module files + extras)
  */
 export async function commitModuleToGitHub(
   moduleId: string,
   sourceDir: string,
   config: GitHubConfig,
-  extraFiles: ExtraCommitFile[] = []
+  extraFiles: ExtraCommitFile[] = [],
+  base?: BranchSnapshot
 ): Promise<{ commitSha: string; filesCommitted: number; message: string }> {
   const files = collectFiles(sourceDir)
   if (files.length === 0) {
@@ -168,7 +207,7 @@ export async function commitModuleToGitHub(
   }
 
   const commitPath = `modules-custom/${moduleId}`
-  const { currentSha, baseTreeSha } = await getHeadAndTree(config)
+  const { currentSha, baseTreeSha } = base ?? (await getBranchSnapshot(config))
 
   // Defense-in-depth: extra files must be repo-root-relative and must not
   // climb out of the repo or alias to the module directory.

@@ -9,7 +9,7 @@
  */
 
 import { NextRequest } from 'next/server'
-import { isVercel } from '@/lib/deployment'
+import { isCloudflare, isVercel } from '@/lib/deployment'
 import { tunnelTrustedOrigins } from '@/lib/auth-origins'
 
 /**
@@ -138,7 +138,10 @@ export function isSameOriginRequest(request: NextRequest): boolean {
  *
  * Proxy headers (X-Forwarded-For / X-Real-IP) are client-forgeable, so they
  * are honored ONLY when something trustworthy set them: the Vercel platform
- * (which overwrites X-Forwarded-For with the real client IP) or an operator
+ * (which overwrites X-Forwarded-For with the real client IP), the Worker in
+ * front of a Cloudflare container (which overwrites both X-Real-IP and
+ * X-Forwarded-For with CF-Connecting-IP — the container is reachable only
+ * through that Worker, see lib/cloudflare/container-proxy.ts), or an operator
  * who declared a trusted reverse proxy via ARI_TRUST_PROXY=1. Anywhere else
  * the headers are ignored — otherwise one header per request buys an
  * attacker a fresh rate-limit bucket, turning every public-route limit into
@@ -152,8 +155,9 @@ export function isSameOriginRequest(request: NextRequest): boolean {
 export function getClientIp(request: NextRequest): string {
   const trustProxy = process.env.ARI_TRUST_PROXY === '1'
   const onVercel = isVercel()
+  const onCloudflare = isCloudflare()
 
-  if (onVercel || trustProxy) {
+  if (onVercel || onCloudflare || trustProxy) {
     // X-Real-IP first: reverse proxies conventionally OVERWRITE it (nginx
     // `proxy_set_header X-Real-IP $remote_addr`), so it can't carry a
     // client-forged value through a trusted proxy. Vercel sets it too.
@@ -170,7 +174,8 @@ export function getClientIp(request: NextRequest): string {
       // client-forged entries on the LEFT — only the RIGHTMOST hop (added
       // by the proxy we trust) is reliable there. Taking the leftmost under
       // an appending proxy would hand attackers a fresh bucket per request.
-      return onVercel ? hops[0] : hops[hops.length - 1]
+      // The Cloudflare Worker replaces the header with a single value.
+      return onVercel || onCloudflare ? hops[0] : hops[hops.length - 1]
     }
   }
 

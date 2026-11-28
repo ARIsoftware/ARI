@@ -14,6 +14,7 @@ import { storageUploadFormSchema, StorageUploadResponseSchema } from '@/lib/open
 import { registry } from '@/lib/openapi/registry'
 import { DEFAULT_SECURITY, ErrorResponseSchema, InternalServerErrorResponse } from '@/lib/openapi/common'
 import { withApiLogging } from '@/lib/api-logging'
+import { getPlatformLabel } from '@/lib/deployment'
 
 registry.registerPath({
   method: 'post',
@@ -44,7 +45,7 @@ async function handlePOST(request: NextRequest) {
 
     if (isStorageUnavailable(storageConfig)) {
       return createErrorResponse(
-        'File storage is not available. Local filesystem storage does not persist on Vercel. Set ARI_STORAGE_PROVIDER and the corresponding credentials in your environment to use a cloud provider.',
+        `File storage is not available. Local filesystem storage does not persist on ${getPlatformLabel()}. Set ARI_STORAGE_PROVIDER and the corresponding credentials in your environment to use a cloud provider.`,
         503
       )
     }

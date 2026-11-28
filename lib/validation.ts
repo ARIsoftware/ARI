@@ -105,6 +105,38 @@ export const vercelConfigureRequestSchema = z.object({
   adminPassword: adminPasswordSchema,
 })
 
+// Body for /api/setup/cloudflare-configure — the Cloudflare Containers branch
+// of the /welcome wizard. The API token is used once server-side and never
+// stored or logged. accountId is only sent when the token can't list the
+// account that runs ARI; the GitHub repo fields only when Workers Builds
+// can't report the repository.
+const githubNameSchema = z
+  .string()
+  .trim()
+  .max(100)
+  .regex(/^[A-Za-z0-9._-]+$/, 'Use only letters, numbers, ".", "_" and "-"')
+export const cloudflareConfigureRequestSchema = z.object({
+  cloudflareToken: envSafeString(300).min(1, 'Cloudflare API token is required'),
+  databaseUrl: envSafeString(2000).optional(),
+  betterAuthSecret: envSafeString(200).optional(),
+  adminEmail: welcomeEmailSchema,
+  adminPassword: adminPasswordSchema,
+  accountId: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{32}$/i, 'Cloudflare account IDs are 32 hexadecimal characters')
+    .optional(),
+  githubToken: envSafeString(300).optional(),
+  githubRepoOwner: githubNameSchema.optional(),
+  githubRepoName: githubNameSchema.optional(),
+  githubBranch: z
+    .string()
+    .trim()
+    .max(255)
+    .regex(/^[A-Za-z0-9._/-]+$/, 'Invalid branch name')
+    .optional(),
+})
+
 // Return the first validation error message from a Zod schema, or null if the
 // value is valid. Used by forms that want inline per-field error text.
 export function firstZodError(schema: z.ZodTypeAny, value: unknown): string | null {

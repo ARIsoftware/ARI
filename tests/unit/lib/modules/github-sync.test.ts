@@ -29,7 +29,7 @@ vi.stubGlobal('fetch', mockFetch)
 
 // ── import SUT after mocks ────────────────────────────────────────────────────
 
-import { getGitHubConfig, commitModuleToGitHub } from '@/lib/modules/github-sync'
+import { getGitHubConfig, commitModuleToGitHub, readRepoFiles } from '@/lib/modules/github-sync'
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -511,6 +511,59 @@ describe('commitModuleToGitHub', () => {
 })
 
 // ── getAllowedRoots — realpathSync fallback ────────────────────────────────────
+
+describe('commitModuleToGitHub — on a given snapshot', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('commits on top of the snapshot without re-reading HEAD, and never forces the ref', async () => {
+    const moduleDir = makeModuleDir('my-module')
+    setupModuleDirWithFile(moduleDir, 'module.json', '{}')
+    const calls: Array<{ url: string; method: string; body?: any }> = []
+    mockFetch.mockImplementation((url: string, opts: any = {}) => {
+      calls.push({ url, method: opts.method ?? 'GET', body: opts.body ? JSON.parse(opts.body) : undefined })
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ sha: `sha-${calls.length}` }) })
+    })
+
+    await commitModuleToGitHub('my-module', moduleDir, makeConfig(), [], {
+      currentSha: 'snap-head',
+      baseTreeSha: 'snap-tree',
+    })
+
+    expect(calls.some((c) => c.url.includes('/git/ref/heads/'))).toBe(false)
+    expect(calls.find((c) => c.url.endsWith('/git/trees'))!.body.base_tree).toBe('snap-tree')
+    expect(calls.find((c) => c.url.endsWith('/git/commits'))!.body.parents).toEqual(['snap-head'])
+    const refUpdate = calls.find((c) => c.method === 'PATCH')!
+    expect(refUpdate.body).toEqual({ sha: expect.any(String) })
+  })
+})
+
+describe('readRepoFiles', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('reads raw file contents at a commit and maps missing files to null', async () => {
+    mockFetch.mockImplementation((url: string) => {
+      if (url.includes('/contents/.npmrc')) return Promise.resolve({ ok: false, status: 404 })
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(`body of ${url}`) })
+    })
+
+    const files = await readRepoFiles(makeConfig(), ['package.json', '.npmrc'], 'abc123')
+
+    expect(files['.npmrc']).toBeNull()
+    expect(files['package.json']).toBe(
+      'body of https://api.github.com/repos/test-owner/test-repo/contents/package.json?ref=abc123',
+    )
+    const [, init] = mockFetch.mock.calls[0]
+    expect(init.headers.Accept).toBe('application/vnd.github.raw+json')
+    expect(init.headers.Authorization).toBe('Bearer ghp_test')
+  })
+
+  it('throws on any other error status', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 403, statusText: 'Forbidden' })
+    await expect(readRepoFiles(makeConfig(), ['package.json'], 'abc123')).rejects.toThrow(
+      'GitHub API error reading package.json: 403 Forbidden',
+    )
+  })
+})
 
 describe('getAllowedRoots — realpathSync fallback on candidate not found', () => {
   it('uses the raw path when realpathSync throws for a candidate root', async () => {

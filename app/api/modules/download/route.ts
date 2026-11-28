@@ -6,19 +6,31 @@ import { getLicenseKey } from '@/lib/license-helpers-server'
 import { z } from 'zod'
 import { writeFile, mkdir, rm, readFile, readdir, cp, stat } from 'fs/promises'
 import { join, dirname, resolve, relative, isAbsolute, sep } from 'path'
-import { getGitHubConfig, commitModuleToGitHub, type ExtraCommitFile } from '@/lib/modules/github-sync'
+import {
+  getGitHubConfig,
+  commitModuleToGitHub,
+  getBranchSnapshot,
+  readRepoFiles,
+  type BranchSnapshot,
+  type ExtraCommitFile,
+} from '@/lib/modules/github-sync'
 import { tmpdir } from 'os'
 import { inflateRawSync } from 'zlib'
 import { runSchemaSqlAtPath } from '@/lib/modules/schema-installer'
 import { withAdminDb } from '@/lib/db'
 import { moduleSettings as moduleSettingsTable } from '@/lib/db/schema'
-import { installModuleNpmDeps, type NpmInstallEvent, type NpmInstallResult } from '@/lib/modules/npm-installer'
+import {
+  HOSTED_INSTALL_FILES,
+  installModuleNpmDeps,
+  type NpmInstallEvent,
+  type NpmInstallResult,
+} from '@/lib/modules/npm-installer'
 import type { ModuleManifest } from '@/lib/modules/module-types'
 import { downloadModuleSchema } from '@/lib/openapi/app-schemas'
 import { registry } from '@/lib/openapi/registry'
 import { DEFAULT_SECURITY, ErrorResponseSchema } from '@/lib/openapi/common'
 import { TARGET_EXISTS_CODE, type ConflictType } from '@/lib/modules/install-types'
-import { isVercel as isVercelDeployment } from '@/lib/deployment'
+import { getDeploymentTarget, isManagedDeployment } from '@/lib/deployment'
 import { withApiLogging } from '@/lib/api-logging'
 
 registry.registerPath({
@@ -195,7 +207,9 @@ export type InstallEvent =
       version: string
       moduleDir: string
       installed_to: string
+      /** True on Vercel only (the field predates `platform`). */
       vercel: boolean
+      platform: 'local' | 'vercel' | 'cloudflare'
       firstRoute?: string
     }
   | { stage: 'fatal'; error: string; code?: string }
@@ -235,11 +249,11 @@ async function handlePOST(request: NextRequest) {
 
   // Conflict gate: if the install target already exists on disk, return 409
   // and let the client confirm before we hit the upstream API or touch files.
-  // Skipped on Vercel because the deployed bundle's modules-custom/ entries
-  // come from prior GitHub commits — a fresh re-install can't be reliably
-  // distinguished from a redeploy and the GitHub-sync flow already gates
-  // persistence there.
-  if (!force && !isVercelDeployment()) {
+  // Skipped on hosted platforms (Vercel, Cloudflare) because the deployed
+  // bundle's modules-custom/ entries come from prior GitHub commits — a fresh
+  // re-install can't be reliably distinguished from a redeploy and the
+  // GitHub-sync flow already gates persistence there.
+  if (!force && !isManagedDeployment()) {
     const customPath = join(process.cwd(), 'modules-custom', moduleName)
     if (await stat(customPath).then(() => true).catch(() => false)) {
       return conflictResponse('custom_exists', moduleName)
@@ -313,9 +327,10 @@ async function handlePOST(request: NextRequest) {
       // ── 1. Extract ────────────────────────────────────────────────
       emit({ stage: 'extract', status: 'start' })
 
-      const isVercel = isVercelDeployment()
+      const platform = getDeploymentTarget()
+      const isManaged = isManagedDeployment()
       const tempExtractDir = join(tmpdir(), `ari-module-extract-${moduleName}-${Date.now()}`)
-      const targetDir = isVercel
+      const targetDir = isManaged
         ? join(tmpdir(), 'ari-modules', moduleName)
         : join(process.cwd(), 'modules-custom', moduleName)
 
@@ -369,15 +384,36 @@ async function handlePOST(request: NextRequest) {
 
       // ── 2. npm dependencies ──────────────────────────────────────
       let mutatedPackageJson: string | undefined
+      let mutatedLockfile: string | undefined
+      // Hosted: the branch commit package.json/pnpm-lock.yaml are read from;
+      // the module commit goes on top of exactly that commit.
+      let branchSnapshot: BranchSnapshot | undefined
       const npmDeps = manifest?.npmDependencies
       if (npmDeps && Object.keys(npmDeps).length > 0) {
         emit({ stage: 'npm', status: 'start', packages: Object.entries(npmDeps).map(([n, v]) => `${n}@${v}`) })
 
-        const ghConfig = isVercel ? getGitHubConfig() : null
+        const ghConfig = isManaged ? getGitHubConfig() : null
+
+        // The running deployment's package.json predates any install committed
+        // since it was built; merging into it would roll those back.
+        let repoFiles: Awaited<ReturnType<typeof readRepoFiles>> | undefined
+        if (ghConfig) {
+          try {
+            branchSnapshot = await getBranchSnapshot(ghConfig)
+            repoFiles = await readRepoFiles(ghConfig, HOSTED_INSTALL_FILES, branchSnapshot.currentSha)
+          } catch (err) {
+            const error = `Could not read package.json from GitHub: ${err instanceof Error ? err.message : String(err)}`
+            emit({ stage: 'npm', status: 'error', error })
+            emit({ stage: 'fatal', error })
+            controller.close()
+            return
+          }
+        }
 
         const npmResult: NpmInstallResult = await installModuleNpmDeps(moduleName, npmDeps, targetDir, {
-          isVercel,
-          githubConfigured: isVercel ? !!ghConfig : undefined,
+          platform,
+          githubConfigured: isManaged ? !!ghConfig : undefined,
+          repoFiles,
           abortSignal: request.signal,
           onEvent: (e: NpmInstallEvent) => {
             // Forward installer events as `progress` so the UI gets live output.
@@ -410,6 +446,10 @@ async function handlePOST(request: NextRequest) {
         if (npmResult.skipped === 'vercel') {
           mutatedPackageJson = npmResult.mutatedPackageJson
           emit({ stage: 'npm', status: 'skipped', detail: 'Vercel — package.json will be committed to GitHub' })
+        } else if (npmResult.skipped === 'cloudflare') {
+          mutatedPackageJson = npmResult.mutatedPackageJson
+          mutatedLockfile = npmResult.mutatedLockfile
+          emit({ stage: 'npm', status: 'skipped', detail: 'Cloudflare — package.json and pnpm-lock.yaml will be committed to GitHub' })
         } else if (npmResult.skipped === 'empty' || (npmResult.installed.length === 0 && npmResult.alreadySatisfied.length === Object.keys(npmDeps).length)) {
           emit({ stage: 'npm', status: 'done', detail: 'all dependencies already satisfied' })
         } else {
@@ -424,16 +464,28 @@ async function handlePOST(request: NextRequest) {
         return
       }
 
-      // ── 3. GitHub sync (Vercel only) ──────────────────────────────
-      if (isVercel) {
+      // ── 3. GitHub sync (hosted platforms only) ────────────────────
+      if (isManaged) {
         const ghConfig = getGitHubConfig()
         if (ghConfig) {
           emit({ stage: 'github', status: 'start' })
           try {
-            const extraFiles: ExtraCommitFile[] = mutatedPackageJson
-              ? [{ repoPath: 'package.json', content: mutatedPackageJson, encoding: 'utf-8' }]
-              : []
-            const result = await commitModuleToGitHub(moduleName, targetDir, ghConfig, extraFiles)
+            const extraFiles: ExtraCommitFile[] = []
+            if (mutatedPackageJson) {
+              extraFiles.push({ repoPath: 'package.json', content: mutatedPackageJson, encoding: 'utf-8' })
+            }
+            if (mutatedLockfile) {
+              extraFiles.push({ repoPath: 'pnpm-lock.yaml', content: mutatedLockfile, encoding: 'utf-8' })
+            }
+            // Root files derived from a snapshot commit on top of it; GitHub
+            // refuses the update if the branch moved since (no force).
+            const result = await commitModuleToGitHub(
+              moduleName,
+              targetDir,
+              ghConfig,
+              extraFiles,
+              extraFiles.length > 0 ? branchSnapshot : undefined,
+            )
             emit({
               stage: 'github',
               status: 'done',
@@ -447,8 +499,8 @@ async function handlePOST(request: NextRequest) {
               status: 'error',
               error: err instanceof Error ? err.message : String(err),
             })
-            // GitHub sync failure on Vercel is fatal: without it, the
-            // freshly-installed module disappears on the next deploy.
+            // GitHub sync failure on a hosted platform is fatal: without it,
+            // the freshly-installed module disappears on the next deploy.
             emit({ stage: 'fatal', error: 'GitHub sync failed; module will not persist past next deploy' })
             controller.close()
             return
@@ -520,8 +572,9 @@ async function handlePOST(request: NextRequest) {
         module: moduleName,
         version,
         moduleDir: targetDir,
-        installed_to: isVercel ? targetDir : `modules-custom/${moduleName}`,
-        vercel: isVercel,
+        installed_to: isManaged ? targetDir : `modules-custom/${moduleName}`,
+        vercel: platform === 'vercel',
+        platform,
         ...(firstRoute ? { firstRoute } : {}),
       })
 

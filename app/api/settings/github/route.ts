@@ -14,7 +14,7 @@ import {
 import { registry } from "@/lib/openapi/registry"
 import { DEFAULT_SECURITY, ErrorResponseSchema } from "@/lib/openapi/common"
 import { withApiLogging } from '@/lib/api-logging'
-import { isVercel } from "@/lib/deployment"
+import { isCloudflare, isVercel } from "@/lib/deployment"
 
 registry.registerPath({
   method: 'get',
@@ -67,6 +67,19 @@ async function handleGET() {
       repoOwner: process.env.VERCEL_GIT_REPO_OWNER || process.env.GITHUB_REPO_OWNER || "",
       repoName: process.env.VERCEL_GIT_REPO_SLUG || process.env.GITHUB_REPO_NAME || "",
       isVercel: true,
+      platform: "vercel",
+    })
+  }
+
+  // On Cloudflare there is no persistent .env.local either — config lives in
+  // the Worker's secrets (owner/repo/branch are written there by the wizard).
+  if (isCloudflare()) {
+    return NextResponse.json({
+      hasToken: !!process.env.GITHUB_TOKEN,
+      repoOwner: process.env.GITHUB_REPO_OWNER || "",
+      repoName: process.env.GITHUB_REPO_NAME || "",
+      isVercel: false,
+      platform: "cloudflare",
     })
   }
 
@@ -85,6 +98,7 @@ async function handleGET() {
     repoOwner: fileVars.GITHUB_REPO_OWNER ?? "",
     repoName: fileVars.GITHUB_REPO_NAME ?? "",
     isVercel: false,
+    platform: "local",
   })
 }
 
@@ -130,6 +144,18 @@ async function handlePOST(request: NextRequest) {
       {
         error:
           "On Vercel, set GITHUB_TOKEN in your Vercel project's Settings → Environment Variables and redeploy. Repository owner and name are detected automatically from the linked Git repository.",
+      },
+      { status: 400 }
+    )
+  }
+
+  // The container's disk is wiped on every restart, so a .env.local write
+  // would silently disappear — the token must be a Worker secret.
+  if (isCloudflare()) {
+    return NextResponse.json(
+      {
+        error:
+          "On Cloudflare, set GITHUB_TOKEN, GITHUB_REPO_OWNER and GITHUB_REPO_NAME as secrets on your ARI Worker (Workers & Pages → your Worker → Settings → Variables and Secrets). ARI restarts with them automatically.",
       },
       { status: 400 }
     )
