@@ -96,6 +96,8 @@ export class AriContainerController {
   private checkedStale = false
   /** The container answered a readiness probe since it was (re)started by this instance. */
   private ready = false
+  /** The current container still needs its inactivity timeout (not set yet, or setting it failed). */
+  private timeoutPending = false
 
   constructor(
     private readonly container: ContainerHandle,
@@ -117,8 +119,15 @@ export class AriContainerController {
    */
   async resume(): Promise<void> {
     if (!this.container.running) return
-    await this.container.setInactivityTimeout(this.inactivityTimeoutMs)
-    this.observeExit()
+    // Never throws: a failed blockConcurrencyWhile callback resets the
+    // Durable Object. A timeout that couldn't be set is retried by handle().
+    try {
+      this.observeExit()
+      this.timeoutPending = true
+      await this.applyInactivityTimeout()
+    } catch (error) {
+      this.log('Could not restore the ARI container inactivity timeout', error)
+    }
   }
 
   /** Forward one browser request to ARI, starting or restarting the container first if needed. */
@@ -163,12 +172,19 @@ export class AriContainerController {
         env: this.options.env,
       })
       this.ready = false
-      await this.storage.put(CONFIG_HASH_KEY, wantedHash)
       this.observeExit()
       // Each start needs its own timeout (resume() covers a container that
       // was already running when this instance was created).
-      await this.container.setInactivityTimeout(this.inactivityTimeoutMs)
+      this.timeoutPending = true
+      // Best effort: a hash that wasn't saved only costs one extra restart
+      // after the next Durable Object restart.
+      await this.storage
+        .put(CONFIG_HASH_KEY, wantedHash)
+        .catch((error: unknown) => this.log('Could not save the ARI container config hash', error))
     }
+    // Retried on every request until it succeeds: without a timeout,
+    // Cloudflare stops the container soon after the Durable Object goes idle.
+    await this.applyInactivityTimeout()
 
     if (!this.ready) {
       await this.waitUntilListening()
@@ -184,6 +200,12 @@ export class AriContainerController {
       return 'its environment (secrets or vars) or instance size changed'
     }
     return null
+  }
+
+  private async applyInactivityTimeout(): Promise<void> {
+    if (!this.timeoutPending) return
+    await this.container.setInactivityTimeout(this.inactivityTimeoutMs)
+    this.timeoutPending = false
   }
 
   /** Any HTTP response counts: ARI answers `/` with a redirect, not a 200. */

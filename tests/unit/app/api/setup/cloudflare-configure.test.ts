@@ -22,6 +22,11 @@ const VARS = [
   'ARI_DEPLOYMENT_TARGET',
   'DATABASE_URL',
   'BETTER_AUTH_SECRET',
+  'BETTER_AUTH_URL',
+  'NEXT_PUBLIC_APP_URL',
+  'ARI_DB_MODE',
+  'ARI_FIRST_RUN_ADMIN_EMAIL',
+  'GITHUB_REPO_OWNER',
   'VERCEL',
   'VERCEL_ENV',
 ] as const
@@ -73,7 +78,7 @@ const VALID_BODY = {
 }
 
 function request(body: unknown, headers: Record<string, string> = {}) {
-  // A fresh client IP per request keeps the 3/min rate limit out of the way.
+  // A fresh client IP per request keeps the per-minute rate limit out of the way.
   ipCounter++
   return new NextRequest(`http://${HOST}/api/setup/cloudflare-configure`, {
     method: 'POST',
@@ -261,6 +266,42 @@ describe('POST /api/setup/cloudflare-configure', () => {
     const res = await POST(request(VALID_BODY))
     expect(res.status).toBe(200)
     expect(patchedSecrets()).not.toHaveProperty('BETTER_AUTH_SECRET')
+  })
+
+  it('keeps values set by hand as dashboard variables instead of writing secrets over them', async () => {
+    cloudflareApi()
+    // The Worker passes its plain-text variables to the container as env.
+    process.env.BETTER_AUTH_URL = 'https://ari.example.com'
+    process.env.GITHUB_REPO_OWNER = 'someone-else'
+    const res = await POST(request({ ...VALID_BODY, githubToken: 'ghp_x' }))
+    expect(res.status).toBe(200)
+    const secrets = patchedSecrets()
+    expect(secrets.BETTER_AUTH_URL).toBeUndefined()
+    expect(secrets.GITHUB_REPO_OWNER).toBeUndefined()
+    expect(secrets.NEXT_PUBLIC_APP_URL.text).toBe(`https://${HOST}`)
+    expect(secrets.GITHUB_REPO_NAME.text).toBe('my-ari')
+  })
+
+  it('refuses to save a secret over a plain-text variable of the same name', async () => {
+    cloudflareApi()
+    process.env.ARI_FIRST_RUN_ADMIN_EMAIL = 'old@example.com'
+    const res = await POST(request(VALID_BODY))
+    expect(res.status).toBe(400)
+    expect((await res.json()).error).toMatch(
+      /^ARI_FIRST_RUN_ADMIN_EMAIL is set as a plain-text variable on your Worker/,
+    )
+    expect(fetchMock.mock.calls.some(([, init]) => init.method === 'PATCH')).toBe(false)
+  })
+
+  it('names every clashing variable at once', async () => {
+    cloudflareApi()
+    process.env.ARI_FIRST_RUN_ADMIN_EMAIL = 'old@example.com'
+    process.env.DATABASE_URL = 'postgres://typed-by-hand'
+    const res = await POST(request(VALID_BODY))
+    expect(res.status).toBe(400)
+    expect((await res.json()).error).toMatch(
+      /^DATABASE_URL, ARI_FIRST_RUN_ADMIN_EMAIL are set as plain-text variables on your Worker, so ARI can't save them as secrets\./,
+    )
   })
 
   it('requires the secret and database URL when none are stored', async () => {

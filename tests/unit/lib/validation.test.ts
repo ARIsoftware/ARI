@@ -10,6 +10,7 @@ import {
   welcomeEnvFieldsSchema,
   welcomeEnvSaveRequestSchema,
   firstZodError,
+  githubBranchSchema,
   flattenZodErrors,
 } from '@/lib/validation'
 import { z } from 'zod'
@@ -371,5 +372,31 @@ describe('firstZodError — nullish fallback to "Invalid value"', () => {
     const result = firstZodError(alwaysFailNoMessages, 'anything')
     // errors[0] is undefined → .message is undefined → ?? 'Invalid value'
     expect(result).toBe('Invalid value')
+  })
+})
+
+describe('githubBranchSchema', () => {
+  it('accepts ordinary branch names', () => {
+    for (const branch of ['main', 'cloudflare', 'feature/new-ui', 'release-2.1.x', 'a.b_c']) {
+      expect(githubBranchSchema.safeParse(branch).success, branch).toBe(true)
+    }
+  })
+
+  it('rejects names that would change the GitHub API path or that git refuses', () => {
+    for (const branch of [
+      '../../contents',
+      'a..b',
+      '/main',
+      'main/',
+      'feature//x',
+      '.hidden',
+      'feature/.x',
+      'main.lock',
+      'main.',
+      'has space',
+      '',
+    ]) {
+      expect(githubBranchSchema.safeParse(branch).success, branch).toBe(false)
+    }
   })
 })

@@ -187,8 +187,9 @@ export function CloudflareDeployStep({
       }
       if (cancelled) return
       if (Date.now() >= deadline) {
-        sessionStorage.removeItem(CLOUDFLARE_CONFIGURING_KEY)
-        // NOT 'error': the secrets were saved; resubmitting can't help.
+        // NOT 'error': the secrets were saved; resubmitting can't help. The
+        // flag stays set, so the reload this state asks for resumes waiting
+        // instead of showing the empty form again.
         setStatus('timeout')
         return
       }

@@ -15,6 +15,7 @@ import {
   type ExtraCommitFile,
 } from '@/lib/modules/github-sync'
 import { tmpdir } from 'os'
+import { randomUUID } from 'crypto'
 import { inflateRawSync } from 'zlib'
 import { runSchemaSqlAtPath } from '@/lib/modules/schema-installer'
 import { withAdminDb } from '@/lib/db'
@@ -329,8 +330,10 @@ async function handlePOST(request: NextRequest) {
       const platform = getDeploymentTarget()
       const isManaged = isManagedDeployment()
       const tempExtractDir = join(tmpdir(), `ari-module-extract-${moduleName}-${Date.now()}`)
+      // Hosted: a folder per request, so an overlapping install of the same
+      // module can't replace these files while this one commits them.
       const targetDir = isManaged
-        ? join(tmpdir(), 'ari-modules', moduleName)
+        ? join(tmpdir(), 'ari-modules', `${moduleName}-${randomUUID()}`)
         : join(process.cwd(), 'modules-custom', moduleName)
 
       try {

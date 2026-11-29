@@ -8,7 +8,7 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 ### Cloudflare
 
-- ARI can now run on Cloudflare. A "Deploy to Cloudflare" button copies ARI into your GitHub account and runs it as a Cloudflare Container (Workers Paid plan required); the `/welcome` wizard then asks for your database, a Cloudflare API token and optionally a GitHub token, saves them as secrets on your Worker, and ARI restarts with them. Local installs and Vercel work exactly as before.
+- ARI can now run on Cloudflare. A "Deploy to Cloudflare" button copies ARI into your GitHub account and runs it as a Cloudflare Container (Workers Paid plan required); the `/welcome` wizard then asks for your database, a Cloudflare API token and optionally a GitHub token, saves them as secrets on your Worker, and ARI restarts with them. Local installs work exactly as before.
 - Installing a module with npm dependencies on Cloudflare commits an updated `pnpm-lock.yaml` along with `package.json`, so the rebuild that follows doesn't fail on an outdated lockfile.
 - Today's Brief's Google sign-in now returns you to ARI's configured address instead of the server's internal one, which sent you to a dead `0.0.0.0:3000` page on Cloudflare.
 
