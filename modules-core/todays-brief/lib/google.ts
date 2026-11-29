@@ -16,6 +16,7 @@
  * TODAYS_BRIEF_* names for new setups.
  */
 
+import { getConfiguredAppUrl } from '@/lib/public-origin'
 import type { BriefMeeting } from '@/modules/todays-brief/types'
 export type { BriefMeeting }
 
@@ -61,7 +62,7 @@ export function getGoogleConfig(): GoogleConfig | null {
 export function getRedirectUri(): string {
   const explicit = readBriefEnv('GOOGLE_REDIRECT_URI')
   if (explicit) return explicit
-  const base = (process.env.BETTER_AUTH_URL || process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(/\/+$/, '')
+  const base = (getConfiguredAppUrl() || 'http://localhost:3000').replace(/\/+$/, '')
   return `${base}/api/modules/todays-brief/google/callback`
 }
 

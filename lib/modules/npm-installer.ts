@@ -77,6 +77,16 @@ export const HOSTED_INSTALL_FILES = [
   '.npmrc',
 ] as const
 
+/**
+ * The HOSTED_INSTALL_FILES a platform actually uses: Vercel only merges
+ * package.json; Cloudflare also regenerates pnpm-lock.yaml from the rest.
+ */
+export function hostedInstallFiles(
+  platform: InstallOpts['platform']
+): readonly (typeof HOSTED_INSTALL_FILES)[number][] {
+  return platform === 'cloudflare' ? HOSTED_INSTALL_FILES : ['package.json']
+}
+
 type InstallOpts = {
   /** Where ARI runs — see getDeploymentTarget() in lib/deployment.ts. */
   platform: 'local' | 'vercel' | 'cloudflare'
@@ -146,7 +156,7 @@ export async function installModuleNpmDeps(
     return {
       ok: false,
       error:
-        'Cannot install npm dependencies on Cloudflare without GitHub configured. Set GITHUB_TOKEN, GITHUB_REPO_OWNER and GITHUB_REPO_NAME as Worker secrets so the updated package.json and pnpm-lock.yaml can be committed to your repository.',
+        'Cannot install npm dependencies on Cloudflare without GitHub configured. Set GITHUB_TOKEN, GITHUB_REPO_OWNER and GITHUB_REPO_NAME (plus GITHUB_BRANCH if Cloudflare builds from a branch other than main) as Worker secrets so the updated package.json and pnpm-lock.yaml can be committed to your repository.',
     }
   }
 

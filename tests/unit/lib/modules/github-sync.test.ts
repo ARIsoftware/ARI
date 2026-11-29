@@ -537,6 +537,43 @@ describe('commitModuleToGitHub — on a given snapshot', () => {
   })
 })
 
+describe('commitModuleToGitHub — branch moved', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  function failRefUpdate(status: number, message: string) {
+    mockFetch.mockImplementation((_url: string, opts: any = {}) => {
+      if (opts.method === 'PATCH') {
+        return Promise.resolve({ ok: false, status, statusText: 'x', json: () => Promise.resolve({ message }) })
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ sha: 's' }) })
+    })
+  }
+
+  it('explains a refused non-fast-forward update as "install again"', async () => {
+    const moduleDir = makeModuleDir('my-module')
+    setupModuleDirWithFile(moduleDir, 'module.json', '{}')
+    failRefUpdate(422, 'Update is not a fast forward')
+    await expect(
+      commitModuleToGitHub('my-module', moduleDir, makeConfig(), [], {
+        currentSha: 'old',
+        baseTreeSha: 'tree',
+      }),
+    ).rejects.toThrow('main changed while this module was being installed (another commit reached it first). Install the module again.')
+  })
+
+  it('passes other ref-update failures through unchanged', async () => {
+    const moduleDir = makeModuleDir('my-module')
+    setupModuleDirWithFile(moduleDir, 'module.json', '{}')
+    failRefUpdate(422, 'Reference does not exist')
+    await expect(
+      commitModuleToGitHub('my-module', moduleDir, makeConfig(), [], {
+        currentSha: 'old',
+        baseTreeSha: 'tree',
+      }),
+    ).rejects.toThrow('GitHub API error: 422 - Reference does not exist')
+  })
+})
+
 describe('readRepoFiles', () => {
   beforeEach(() => vi.clearAllMocks())
 

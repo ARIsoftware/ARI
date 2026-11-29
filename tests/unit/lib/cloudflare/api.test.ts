@@ -180,6 +180,37 @@ describe('resolveWorkerFromHost', () => {
     )
   })
 
+  it('finds the owning account even when another account’s lookup fails', async () => {
+    routes({
+      '/accounts?per_page=50&page=1': () =>
+        cf(200, [
+          { id: 'acc0', name: 'A' },
+          { id: 'acc1', name: 'Noam' },
+        ]),
+      '/accounts/acc0/workers/subdomain': () => cfError(500, 'boom'),
+      '/accounts/acc1/workers/subdomain': () => cf(200, { subdomain: 'noam' }),
+      '/accounts/acc1/workers/scripts': () => cf(200, [{ id: 'ari', tag: 'tag123' }]),
+    })
+    await expect(resolveWorkerFromHost(TOKEN, 'ari.noam.workers.dev')).resolves.toEqual(WORKER)
+  })
+
+  it('looks accounts up in batches of ten', async () => {
+    const accounts = Array.from({ length: 12 }, (_, i) => ({ id: `acc${i}`, name: `A${i}` }))
+    const table: Record<string, () => Response> = {
+      '/accounts?per_page=50&page=1': () => cf(200, accounts),
+      '/accounts/acc11/workers/scripts': () => cf(200, [{ id: 'ari', tag: 't11' }]),
+    }
+    for (const a of accounts) {
+      table[`/accounts/${a.id}/workers/subdomain`] = () =>
+        cf(200, { subdomain: a.id === 'acc11' ? 'noam' : `other${a.id}` })
+    }
+    routes(table)
+    await expect(resolveWorkerFromHost(TOKEN, 'ari.noam.workers.dev')).resolves.toMatchObject({
+      accountId: 'acc11',
+      scriptTag: 't11',
+    })
+  })
+
   it('reports a missing Worker in the matched account', async () => {
     routes({
       '/accounts?per_page=50&page=1': () => cf(200, [{ id: 'acc1', name: 'Noam' }]),

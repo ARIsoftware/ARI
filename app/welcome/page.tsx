@@ -28,6 +28,7 @@ import {
 } from '@/components/ui/select'
 import { StepIndicator } from './components/step-indicator'
 import { CloudflareDeployStep, CLOUDFLARE_CONFIGURING_KEY } from './components/cloudflare-deploy-step'
+import { readApiResultOrThrow } from '@/lib/setup/api-result'
 import { CodeBlock } from './components/code-block'
 import { renderEnvFile } from '@/lib/env-file'
 import {
@@ -97,32 +98,6 @@ const STEP_ORDER_LOCAL = ['account', 'personal', 'download']
 const STEP_ORDER_CLOUD = ['account', 'personal', 'supabase', 'download']
 const STEP_ORDER_VERCEL = ['account', 'personal', 'vercel-deploy']
 const STEP_ORDER_CLOUDFLARE = ['account', 'personal', 'cloudflare-deploy']
-
-// Read a wizard POST response, returning the parsed body on success or throwing
-// the most specific error message available. The server can return non-JSON on
-// hard errors (dev error pages, proxy failures), so fall back to raw text.
-// Shared by the local (.env.local) and Vercel setup submit handlers.
-async function readApiResultOrThrow(res: Response): Promise<Record<string, unknown>> {
-  const rawBody = await res.text()
-  let data: Record<string, unknown> = {}
-  try {
-    data = rawBody ? JSON.parse(rawBody) : {}
-  } catch {
-    // non-JSON body
-  }
-  if (!res.ok || !data.success) {
-    const details = Array.isArray(data.details) ? data.details : []
-    const first = details[0] as { path?: string; message?: string } | undefined
-    const detail = first?.message ? `${first.path || 'value'}: ${first.message}` : null
-    throw new Error(
-      detail ||
-        (typeof data.error === 'string' ? data.error : null) ||
-        rawBody.slice(0, 200) ||
-        `HTTP ${res.status}`,
-    )
-  }
-  return data
-}
 
 export default function WelcomePage() {
   const [completedLines, setCompletedLines] = useState<string[]>([])
@@ -2779,8 +2754,9 @@ export default function WelcomePage() {
             {/* Cloudflare Deploy Tab (Cloudflare installs only — replaces the Save step) */}
             {currentTab === 'cloudflare-deploy' && (
               <CloudflareDeployStep
-                // Remount when a reload restores a later stage (initialStatus is
-                // only read on mount).
+                // initialStatus is only read on mount. The step reports each stage
+                // it reaches, so a reload or leaving the step and coming back
+                // resumes it instead of showing the empty form.
                 key={cloudflareInitialStatus}
                 databaseUrl={formData.databaseUrl}
                 onDatabaseUrlChange={(value) =>
@@ -2796,6 +2772,7 @@ export default function WelcomePage() {
                 needsDatabaseUrl={needsDatabaseUrl}
                 needsAuthSecret={needsAuthSecret}
                 initialStatus={cloudflareInitialStatus}
+                onStageChange={setCloudflareInitialStatus}
                 onBack={goToPreviousStep}
               />
             )}

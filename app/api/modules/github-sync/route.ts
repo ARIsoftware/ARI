@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import path from 'path'
 import { tmpdir } from 'os'
 import { getGitHubConfig, commitModuleToGitHub } from '@/lib/modules/github-sync'
+import { acquireHostedInstallLock } from '@/lib/modules/hosted-install-lock'
 import { getAuthenticatedUser } from '@/lib/auth-helpers'
 import { requirePermission } from '@/lib/api-helpers'
 import { logger } from '@/lib/logger'
@@ -82,7 +83,15 @@ async function handlePOST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid module directory' }, { status: 400 })
     }
 
-    const result = await commitModuleToGitHub(moduleId, resolvedDir, config)
+    // Take turns with in-flight module installs, which commit to the same
+    // branch on top of a commit they read earlier.
+    const release = await acquireHostedInstallLock()
+    let result: Awaited<ReturnType<typeof commitModuleToGitHub>>
+    try {
+      result = await commitModuleToGitHub(moduleId, resolvedDir, config)
+    } finally {
+      release()
+    }
 
     return NextResponse.json({
       success: true,
