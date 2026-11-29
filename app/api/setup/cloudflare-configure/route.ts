@@ -229,7 +229,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json(
           {
             error:
-              'Cloudflare rejected the API token. Create a new user API token (My Profile → API Tokens) with Workers Scripts: Edit, Account Settings: Read and Workers CI: Read, and try again.',
+              'Cloudflare rejected the API token. Create a new user API token (My Profile → API Tokens) with Workers Scripts: Edit, Account Settings: Read and Workers Builds Configuration: Read, and try again.',
           },
           { status: 400 },
         )
