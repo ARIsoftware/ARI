@@ -33,7 +33,7 @@ export class CloudflareApiError extends Error {
 export class WorkerNotIdentifiedError extends CloudflareApiError {
   constructor() {
     super(
-      'Finish setup at this Worker’s workers.dev address (Workers & Pages → your Worker → Settings → Domains & Routes): ARI uses it to check that the API token belongs to the account running ARI. Your custom domain works once setup is done.',
+      'Finish setup at this Worker’s workers.dev address (Workers & Pages → your Worker → Settings → Domains & Routes): ARI uses it to check that the API token belongs to the account running ARI. You can move ARI to a custom domain after setup.',
       400,
     )
     this.name = 'WorkerNotIdentifiedError'

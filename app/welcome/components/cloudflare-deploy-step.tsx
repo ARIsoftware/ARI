@@ -412,8 +412,8 @@ export function CloudflareDeployStep({
                 </ExternalA>{' '}
                 (not an account token) with these permissions on the account that runs ARI:{' '}
                 <strong>Workers Scripts: Edit</strong>, <strong>Account Settings: Read</strong> and{' '}
-                <strong>Workers CI: Read</strong>. ARI uses it once — to save your configuration —
-                and never stores it. You can delete the token afterwards.
+                <strong>Workers Builds Configuration: Read</strong>. ARI uses it once — to save your
+                configuration — and never stores it. You can delete the token afterwards.
               </p>
             </div>
 
