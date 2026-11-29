@@ -1487,7 +1487,7 @@ export default function ModulesPage() {
                                 : 'Set '}
                               <code className="px-1 py-0.5 bg-muted rounded text-[11px]">GITHUB_TOKEN</code>
                               {platform === 'cloudflare'
-                                ? ', GITHUB_REPO_OWNER and GITHUB_REPO_NAME as secrets on your ARI Worker to enable.'
+                                ? ', GITHUB_REPO_OWNER and GITHUB_REPO_NAME (plus GITHUB_BRANCH if Cloudflare builds from a branch other than main) as secrets on your ARI Worker to enable.'
                                 : installSuccess?.managed
                                   ? ' in your Vercel environment variables to enable — your repository is detected automatically.'
                                   : ' and your repository details in Settings → Git to enable.'}{' '}
@@ -1844,6 +1844,7 @@ export default function ModulesPage() {
                       <p>GITHUB_TOKEN</p>
                       <p>GITHUB_REPO_OWNER</p>
                       <p>GITHUB_REPO_NAME</p>
+                      <p>GITHUB_BRANCH — only if Cloudflare builds from a branch other than main</p>
                     </div>
                     <p>
                       <a

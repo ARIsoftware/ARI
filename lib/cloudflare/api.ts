@@ -13,6 +13,8 @@
 const CLOUDFLARE_API = 'https://api.cloudflare.com/client/v4'
 /** Upper bound on account pages walked (50 per page). */
 const MAX_ACCOUNT_PAGES = 20
+/** Accounts whose workers.dev subdomain is looked up in parallel. */
+const SUBDOMAIN_LOOKUP_BATCH = 10
 
 export class CloudflareApiError extends Error {
   status: number
@@ -201,11 +203,21 @@ export async function resolveWorkerFromHost(
       throw new AccountNotFoundError()
     throw error
   }
-  for (const account of accounts) {
-    if ((await getWorkersSubdomain(token, account.id)) === parsed.subdomain) {
-      return worker(account.id)
+  // Batched and settled: a token that sees many accounts isn't walked one
+  // request at a time, and one account failing doesn't hide a later one that
+  // owns this Worker. A failure is reported only if no account matched.
+  let firstError: unknown
+  for (let i = 0; i < accounts.length; i += SUBDOMAIN_LOOKUP_BATCH) {
+    const batch = accounts.slice(i, i + SUBDOMAIN_LOOKUP_BATCH)
+    const subdomains = await Promise.allSettled(
+      batch.map((account) => getWorkersSubdomain(token, account.id)),
+    )
+    for (const [index, result] of subdomains.entries()) {
+      if (result.status === 'rejected') firstError ??= result.reason
+      else if (result.value === parsed.subdomain) return worker(batch[index].id)
     }
   }
+  if (firstError) throw firstError
   throw new AccountNotFoundError()
 }
 

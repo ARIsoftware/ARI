@@ -32,7 +32,7 @@ export function GitTab(): React.ReactElement {
         setHasToken(!!data.hasToken)
         setGithubRepoOwner(data.repoOwner ?? "")
         setGithubRepoName(data.repoName ?? "")
-        setIsVercelDeployment(!!data.isVercel)
+        setIsVercelDeployment(data.platform === "vercel")
         setIsCloudflareDeployment(data.platform === "cloudflare")
       }
     } catch (err) {
@@ -208,6 +208,11 @@ export function GitTab(): React.ReactElement {
                   <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">GITHUB_REPO_OWNER</code>{" "}
                   and{" "}
                   <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">GITHUB_REPO_NAME</code>
+                  , plus{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">GITHUB_BRANCH</code> if
+                  Cloudflare builds from a branch other than{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">main</code> (Settings →
+                  Build → Branch control)
                 </li>
                 <li>
                   ARI restarts with the new secrets automatically on the next request

@@ -42,7 +42,11 @@ vi.mock('child_process', () => ({
 
 // ── import SUT + mocked helpers after vi.mock ─────────────────────────────────
 
-import { installModuleNpmDeps, validateNpmDeps } from '@/lib/modules/npm-installer'
+import {
+  hostedInstallFiles,
+  installModuleNpmDeps,
+  validateNpmDeps,
+} from '@/lib/modules/npm-installer'
 import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'fs/promises'
 import { spawn } from 'child_process'
 import { satisfies, rangeAnchor } from '@/scripts/lib/semver-range.js'
@@ -930,5 +934,17 @@ describe('installModuleNpmDeps — cloudflare path', () => {
     })
     expect(result).toEqual({ ok: false, error: 'Failed to update pnpm-lock.yaml: ENOSPC' })
     expect(mockRm).not.toHaveBeenCalled()
+  })
+})
+
+describe('hostedInstallFiles', () => {
+  it('reads only package.json on Vercel and every lockfile input on Cloudflare', () => {
+    expect(hostedInstallFiles('vercel')).toEqual(['package.json'])
+    expect(hostedInstallFiles('cloudflare')).toEqual([
+      'package.json',
+      'pnpm-lock.yaml',
+      'pnpm-workspace.yaml',
+      '.npmrc',
+    ])
   })
 })

@@ -19,6 +19,7 @@ import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
 import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { readApiResultOrThrow, SetupApiError } from '@/lib/setup/api-result'
 
 /** Survives reloads while the container restarts (the poll can take minutes). */
 export const CLOUDFLARE_CONFIGURING_KEY = 'ari:welcome:cloudflare-configuring'
@@ -41,6 +42,8 @@ interface CloudflareDeployStepProps {
   needsDatabaseUrl: boolean
   needsAuthSecret: boolean
   initialStatus?: 'idle' | 'waiting' | 'complete'
+  /** Reports the stages the parent must restore if this step remounts. */
+  onStageChange?: (status: 'waiting' | 'complete') => void
   onBack: () => void
 }
 
@@ -82,6 +85,7 @@ export function CloudflareDeployStep({
   needsDatabaseUrl,
   needsAuthSecret,
   initialStatus = 'idle',
+  onStageChange,
   onBack,
 }: CloudflareDeployStepProps) {
   const [status, setStatus] = useState<Status>(initialStatus)
@@ -131,30 +135,18 @@ export function CloudflareDeployStep({
             : {}),
         }),
       })
-      const rawBody = await res.text()
-      let data: Record<string, unknown> = {}
-      try {
-        data = rawBody ? JSON.parse(rawBody) : {}
-      } catch {
-        // non-JSON body (e.g. a proxy error page)
-      }
-      if (!res.ok || !data.success) {
-        if (data.needsAccountId) setNeedsAccountId(true)
-        if (data.needsGithubRepo) setNeedsGithubRepo(true)
-        const details = Array.isArray(data.details) ? data.details : []
-        const first = details[0] as { path?: string; message?: string } | undefined
-        throw new Error(
-          (first?.message ? `${first.path || 'value'}: ${first.message}` : null) ||
-            (typeof data.error === 'string' ? data.error : null) ||
-            rawBody.slice(0, 200) ||
-            `HTTP ${res.status}`,
-        )
-      }
+      await readApiResultOrThrow(res)
       setCloudflareToken('')
       setGithubToken('')
       sessionStorage.setItem(CLOUDFLARE_CONFIGURING_KEY, '1')
       setStatus('waiting')
+      onStageChange?.('waiting')
     } catch (err) {
+      // The server asks for what it couldn't work out itself.
+      if (err instanceof SetupApiError) {
+        if (err.body.needsAccountId) setNeedsAccountId(true)
+        if (err.body.needsGithubRepo) setNeedsGithubRepo(true)
+      }
       setStatus('error')
       setError(err instanceof Error ? err.message : 'Failed to configure Cloudflare')
     }
@@ -185,6 +177,7 @@ export function CloudflareDeployStep({
         if (data.setupComplete) {
           sessionStorage.removeItem(CLOUDFLARE_CONFIGURING_KEY)
           setStatus('complete')
+          onStageChange?.('complete')
           return
         }
       } catch {
@@ -206,7 +199,7 @@ export function CloudflareDeployStep({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [status])
+  }, [status, onStageChange])
 
   const showProgress = status === 'waiting' || status === 'complete' || status === 'timeout'
 

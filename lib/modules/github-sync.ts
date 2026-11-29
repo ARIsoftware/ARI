@@ -17,6 +17,13 @@ export function getGitHubConfig() {
 
 type GitHubConfig = NonNullable<ReturnType<typeof getGitHubConfig>>
 
+class GitHubApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+    this.name = 'GitHubApiError'
+  }
+}
+
 async function githubApi(endpoint: string, config: GitHubConfig, options: RequestInit = {}) {
   const url = `https://api.github.com/repos/${config.owner}/${config.repo}${endpoint}`
   const response = await fetch(url, {
@@ -30,7 +37,10 @@ async function githubApi(endpoint: string, config: GitHubConfig, options: Reques
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
-    throw new Error(`GitHub API error: ${response.status} - ${error.message || response.statusText}`)
+    throw new GitHubApiError(
+      `GitHub API error: ${response.status} - ${error.message || response.statusText}`,
+      response.status
+    )
   }
   return response.json()
 }
@@ -161,11 +171,22 @@ async function commitTree(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message, tree: newTree.sha, parents: [parentSha] }),
   })
-  await githubApi(`/git/refs/heads/${config.branch}`, config, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sha: newCommit.sha }),
-  })
+  try {
+    await githubApi(`/git/refs/heads/${config.branch}`, config, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sha: newCommit.sha }),
+    })
+  } catch (err) {
+    // Not a fast-forward: another commit reached the branch after this one's
+    // parent was read. Retrying the whole install builds on the new HEAD.
+    if (err instanceof GitHubApiError && err.status === 422 && /fast.forward/i.test(err.message)) {
+      throw new Error(
+        `${config.branch} changed while this module was being installed (another commit reached it first). Install the module again.`
+      )
+    }
+    throw err
+  }
   return newCommit.sha
 }
 

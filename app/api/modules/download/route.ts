@@ -20,11 +20,12 @@ import { runSchemaSqlAtPath } from '@/lib/modules/schema-installer'
 import { withAdminDb } from '@/lib/db'
 import { moduleSettings as moduleSettingsTable } from '@/lib/db/schema'
 import {
-  HOSTED_INSTALL_FILES,
+  hostedInstallFiles,
   installModuleNpmDeps,
   type NpmInstallEvent,
   type NpmInstallResult,
 } from '@/lib/modules/npm-installer'
+import { acquireHostedInstallLock, isHostedInstallLockBusy } from '@/lib/modules/hosted-install-lock'
 import type { ModuleManifest } from '@/lib/modules/module-types'
 import { downloadModuleSchema } from '@/lib/openapi/app-schemas'
 import { registry } from '@/lib/openapi/registry'
@@ -207,8 +208,6 @@ export type InstallEvent =
       version: string
       moduleDir: string
       installed_to: string
-      /** True on Vercel only (the field predates `platform`). */
-      vercel: boolean
       platform: 'local' | 'vercel' | 'cloudflare'
       firstRoute?: string
     }
@@ -382,139 +381,153 @@ async function handlePOST(request: NextRequest) {
         // steps (schema install is path-driven, not manifest-driven).
       }
 
-      // ── 2. npm dependencies ──────────────────────────────────────
-      let mutatedPackageJson: string | undefined
-      let mutatedLockfile: string | undefined
-      // Hosted: the branch commit package.json/pnpm-lock.yaml are read from;
-      // the module commit goes on top of exactly that commit.
-      let branchSnapshot: BranchSnapshot | undefined
-      const npmDeps = manifest?.npmDependencies
-      if (npmDeps && Object.keys(npmDeps).length > 0) {
-        emit({ stage: 'npm', status: 'start', packages: Object.entries(npmDeps).map(([n, v]) => `${n}@${v}`) })
+      // Steps 2–3 on a hosted platform read the GitHub branch and commit on
+      // top of what they read, so concurrent installs take turns
+      // (lib/modules/hosted-install-lock.ts).
+      let releaseHostedLock: (() => void) | undefined
+      if (isManaged) {
+        if (isHostedInstallLockBusy()) {
+          emit({ stage: 'npm', status: 'progress', detail: 'Waiting for another module install to finish…' })
+        }
+        releaseHostedLock = await acquireHostedInstallLock()
+      }
+      try {
+        // ── 2. npm dependencies ──────────────────────────────────────
+        let mutatedPackageJson: string | undefined
+        let mutatedLockfile: string | undefined
+        // Hosted: the branch commit package.json/pnpm-lock.yaml are read from;
+        // the module commit goes on top of exactly that commit.
+        let branchSnapshot: BranchSnapshot | undefined
+        const npmDeps = manifest?.npmDependencies
+        if (npmDeps && Object.keys(npmDeps).length > 0) {
+          emit({ stage: 'npm', status: 'start', packages: Object.entries(npmDeps).map(([n, v]) => `${n}@${v}`) })
 
-        const ghConfig = isManaged ? getGitHubConfig() : null
+          const ghConfig = isManaged ? getGitHubConfig() : null
 
-        // The running deployment's package.json predates any install committed
-        // since it was built; merging into it would roll those back.
-        let repoFiles: Awaited<ReturnType<typeof readRepoFiles>> | undefined
-        if (ghConfig) {
-          try {
-            branchSnapshot = await getBranchSnapshot(ghConfig)
-            repoFiles = await readRepoFiles(ghConfig, HOSTED_INSTALL_FILES, branchSnapshot.currentSha)
-          } catch (err) {
-            const error = `Could not read package.json from GitHub: ${err instanceof Error ? err.message : String(err)}`
-            emit({ stage: 'npm', status: 'error', error })
-            emit({ stage: 'fatal', error })
+          // The running deployment's package.json predates any install committed
+          // since it was built; merging into it would roll those back.
+          let repoFiles: Awaited<ReturnType<typeof readRepoFiles>> | undefined
+          if (ghConfig) {
+            try {
+              branchSnapshot = await getBranchSnapshot(ghConfig)
+              repoFiles = await readRepoFiles(ghConfig, hostedInstallFiles(platform), branchSnapshot.currentSha)
+            } catch (err) {
+              const error = `Could not read package.json from GitHub: ${err instanceof Error ? err.message : String(err)}`
+              emit({ stage: 'npm', status: 'error', error })
+              emit({ stage: 'fatal', error })
+              controller.close()
+              return
+            }
+          }
+
+          const npmResult: NpmInstallResult = await installModuleNpmDeps(moduleName, npmDeps, targetDir, {
+            platform,
+            githubConfigured: isManaged ? !!ghConfig : undefined,
+            repoFiles,
+            abortSignal: request.signal,
+            onEvent: (e: NpmInstallEvent) => {
+              // Forward installer events as `progress` so the UI gets live output.
+              if (e.type === 'stderr' || e.type === 'spawn' || e.type === 'cache-bust' || e.type === 'already-satisfied') {
+                emit({
+                  stage: 'npm',
+                  status: 'progress',
+                  detail:
+                    e.type === 'stderr' ? e.line :
+                    e.type === 'spawn' ? e.command :
+                    e.type === 'cache-bust' ? `cache-bust: touched ${e.touched} file(s)` :
+                    `already-satisfied: ${e.packages.join(', ')}`,
+                })
+              }
+            },
+          })
+
+          if (!npmResult.ok) {
+            emit({
+              stage: 'npm',
+              status: 'error',
+              error: npmResult.error,
+              ...(npmResult.conflict ? { conflict: npmResult.conflict } : {}),
+            })
+            emit({ stage: 'fatal', error: npmResult.error })
             controller.close()
             return
           }
+
+          if (npmResult.skipped === 'vercel') {
+            mutatedPackageJson = npmResult.mutatedPackageJson
+            emit({ stage: 'npm', status: 'skipped', detail: 'Vercel — package.json will be committed to GitHub' })
+          } else if (npmResult.skipped === 'cloudflare') {
+            mutatedPackageJson = npmResult.mutatedPackageJson
+            mutatedLockfile = npmResult.mutatedLockfile
+            emit({ stage: 'npm', status: 'skipped', detail: 'Cloudflare — package.json and pnpm-lock.yaml will be committed to GitHub' })
+          } else if (npmResult.skipped === 'empty' || (npmResult.installed.length === 0 && npmResult.alreadySatisfied.length === Object.keys(npmDeps).length)) {
+            emit({ stage: 'npm', status: 'done', detail: 'all dependencies already satisfied' })
+          } else {
+            emit({ stage: 'npm', status: 'done', packages: npmResult.installed })
+          }
+        } else {
+          emit({ stage: 'npm', status: 'skipped', detail: 'no declared dependencies' })
         }
-
-        const npmResult: NpmInstallResult = await installModuleNpmDeps(moduleName, npmDeps, targetDir, {
-          platform,
-          githubConfigured: isManaged ? !!ghConfig : undefined,
-          repoFiles,
-          abortSignal: request.signal,
-          onEvent: (e: NpmInstallEvent) => {
-            // Forward installer events as `progress` so the UI gets live output.
-            if (e.type === 'stderr' || e.type === 'spawn' || e.type === 'cache-bust' || e.type === 'already-satisfied') {
-              emit({
-                stage: 'npm',
-                status: 'progress',
-                detail:
-                  e.type === 'stderr' ? e.line :
-                  e.type === 'spawn' ? e.command :
-                  e.type === 'cache-bust' ? `cache-bust: touched ${e.touched} file(s)` :
-                  `already-satisfied: ${e.packages.join(', ')}`,
-              })
-            }
-          },
-        })
-
-        if (!npmResult.ok) {
-          emit({
-            stage: 'npm',
-            status: 'error',
-            error: npmResult.error,
-            ...(npmResult.conflict ? { conflict: npmResult.conflict } : {}),
-          })
-          emit({ stage: 'fatal', error: npmResult.error })
+        if (aborted()) {
+          emit({ stage: 'fatal', error: 'aborted' })
           controller.close()
           return
         }
 
-        if (npmResult.skipped === 'vercel') {
-          mutatedPackageJson = npmResult.mutatedPackageJson
-          emit({ stage: 'npm', status: 'skipped', detail: 'Vercel — package.json will be committed to GitHub' })
-        } else if (npmResult.skipped === 'cloudflare') {
-          mutatedPackageJson = npmResult.mutatedPackageJson
-          mutatedLockfile = npmResult.mutatedLockfile
-          emit({ stage: 'npm', status: 'skipped', detail: 'Cloudflare — package.json and pnpm-lock.yaml will be committed to GitHub' })
-        } else if (npmResult.skipped === 'empty' || (npmResult.installed.length === 0 && npmResult.alreadySatisfied.length === Object.keys(npmDeps).length)) {
-          emit({ stage: 'npm', status: 'done', detail: 'all dependencies already satisfied' })
-        } else {
-          emit({ stage: 'npm', status: 'done', packages: npmResult.installed })
-        }
-      } else {
-        emit({ stage: 'npm', status: 'skipped', detail: 'no declared dependencies' })
-      }
-      if (aborted()) {
-        emit({ stage: 'fatal', error: 'aborted' })
-        controller.close()
-        return
-      }
-
-      // ── 3. GitHub sync (hosted platforms only) ────────────────────
-      if (isManaged) {
-        const ghConfig = getGitHubConfig()
-        if (ghConfig) {
-          emit({ stage: 'github', status: 'start' })
-          try {
-            const extraFiles: ExtraCommitFile[] = []
-            if (mutatedPackageJson) {
-              extraFiles.push({ repoPath: 'package.json', content: mutatedPackageJson, encoding: 'utf-8' })
+        // ── 3. GitHub sync (hosted platforms only) ────────────────────
+        if (isManaged) {
+          const ghConfig = getGitHubConfig()
+          if (ghConfig) {
+            emit({ stage: 'github', status: 'start' })
+            try {
+              const extraFiles: ExtraCommitFile[] = []
+              if (mutatedPackageJson) {
+                extraFiles.push({ repoPath: 'package.json', content: mutatedPackageJson, encoding: 'utf-8' })
+              }
+              if (mutatedLockfile) {
+                extraFiles.push({ repoPath: 'pnpm-lock.yaml', content: mutatedLockfile, encoding: 'utf-8' })
+              }
+              // Root files derived from a snapshot commit on top of it; GitHub
+              // refuses the update if the branch moved since (no force).
+              const result = await commitModuleToGitHub(
+                moduleName,
+                targetDir,
+                ghConfig,
+                extraFiles,
+                extraFiles.length > 0 ? branchSnapshot : undefined,
+              )
+              emit({
+                stage: 'github',
+                status: 'done',
+                commitSha: result.commitSha,
+                filesCommitted: result.filesCommitted,
+              })
+            } catch (err: unknown) {
+              console.error('[API /modules/download] GitHub sync failed:', err)
+              emit({
+                stage: 'github',
+                status: 'error',
+                error: err instanceof Error ? err.message : String(err),
+              })
+              // GitHub sync failure on a hosted platform is fatal: without it,
+              // the freshly-installed module disappears on the next deploy.
+              emit({ stage: 'fatal', error: 'GitHub sync failed; module will not persist past next deploy' })
+              controller.close()
+              return
             }
-            if (mutatedLockfile) {
-              extraFiles.push({ repoPath: 'pnpm-lock.yaml', content: mutatedLockfile, encoding: 'utf-8' })
-            }
-            // Root files derived from a snapshot commit on top of it; GitHub
-            // refuses the update if the branch moved since (no force).
-            const result = await commitModuleToGitHub(
-              moduleName,
-              targetDir,
-              ghConfig,
-              extraFiles,
-              extraFiles.length > 0 ? branchSnapshot : undefined,
-            )
-            emit({
-              stage: 'github',
-              status: 'done',
-              commitSha: result.commitSha,
-              filesCommitted: result.filesCommitted,
-            })
-          } catch (err: unknown) {
-            console.error('[API /modules/download] GitHub sync failed:', err)
-            emit({
-              stage: 'github',
-              status: 'error',
-              error: err instanceof Error ? err.message : String(err),
-            })
-            // GitHub sync failure on a hosted platform is fatal: without it,
-            // the freshly-installed module disappears on the next deploy.
-            emit({ stage: 'fatal', error: 'GitHub sync failed; module will not persist past next deploy' })
-            controller.close()
-            return
+          } else {
+            emit({ stage: 'github', status: 'skipped', error: 'GitHub not configured' })
           }
         } else {
-          emit({ stage: 'github', status: 'skipped', error: 'GitHub not configured' })
+          emit({ stage: 'github', status: 'skipped' })
         }
-      } else {
-        emit({ stage: 'github', status: 'skipped' })
-      }
-      if (aborted()) {
-        emit({ stage: 'fatal', error: 'aborted' })
-        controller.close()
-        return
+        if (aborted()) {
+          emit({ stage: 'fatal', error: 'aborted' })
+          controller.close()
+          return
+        }
+      } finally {
+        releaseHostedLock?.()
       }
 
       // ── 4. Schema install ────────────────────────────────────────
@@ -573,7 +586,6 @@ async function handlePOST(request: NextRequest) {
         version,
         moduleDir: targetDir,
         installed_to: isManaged ? targetDir : `modules-custom/${moduleName}`,
-        vercel: platform === 'vercel',
         platform,
         ...(firstRoute ? { firstRoute } : {}),
       })

@@ -155,7 +155,7 @@ async function handlePOST(request: NextRequest) {
     return NextResponse.json(
       {
         error:
-          "On Cloudflare, set GITHUB_TOKEN, GITHUB_REPO_OWNER and GITHUB_REPO_NAME as secrets on your ARI Worker (Workers & Pages → your Worker → Settings → Variables and Secrets). ARI restarts with them automatically.",
+          "On Cloudflare, set GITHUB_TOKEN, GITHUB_REPO_OWNER and GITHUB_REPO_NAME (plus GITHUB_BRANCH if Cloudflare builds from a branch other than main) as secrets on your ARI Worker (Workers & Pages → your Worker → Settings → Variables and Secrets). ARI restarts with them automatically.",
       },
       { status: 400 }
     )
