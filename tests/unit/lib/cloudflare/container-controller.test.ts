@@ -237,6 +237,58 @@ describe('AriContainerController', () => {
     expect(running.handle.monitor).toHaveBeenCalledTimes(1)
   })
 
+  it('resume() never throws (it runs inside blockConcurrencyWhile); handle() retries the timeout', async () => {
+    const c = fakeContainer({ running: true })
+    const failure = new Error('timeout API unavailable')
+    ;(c.handle.setInactivityTimeout as ReturnType<typeof vi.fn>).mockRejectedValueOnce(failure)
+    const log = vi.fn()
+    const store = memoryStore({
+      'ari:container-config-hash': await containerConfigHash(ENV, 'basic'),
+    })
+    const ctl = controller(c, store, { log })
+
+    await expect(ctl.resume()).resolves.toBeUndefined()
+    expect(log).toHaveBeenCalledWith(
+      'Could not restore the ARI container inactivity timeout',
+      failure,
+    )
+    expect(c.handle.monitor).toHaveBeenCalledTimes(1)
+
+    await ctl.handle(req())
+    expect(c.handle.setInactivityTimeout).toHaveBeenCalledTimes(2)
+    expect(c.handle.start).not.toHaveBeenCalled()
+  })
+
+  it('retries a failed inactivity timeout after a start on the next request', async () => {
+    const c = fakeContainer()
+    const failure = new Error('timeout API unavailable')
+    ;(c.handle.setInactivityTimeout as ReturnType<typeof vi.fn>).mockRejectedValueOnce(failure)
+    const ctl = controller(c)
+
+    await expect(ctl.handle(req())).rejects.toThrow(failure)
+    // Monitoring was set up before the failure, so the container isn't orphaned.
+    expect(c.handle.monitor).toHaveBeenCalledTimes(1)
+
+    await ctl.handle(req())
+    expect(c.handle.setInactivityTimeout).toHaveBeenCalledTimes(2)
+    expect(c.handle.start).toHaveBeenCalledTimes(1)
+    await ctl.handle(req())
+    expect(c.handle.setInactivityTimeout).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps serving when the config hash cannot be saved', async () => {
+    const c = fakeContainer()
+    const failure = new Error('storage unavailable')
+    const store = memoryStore()
+    store.put = vi.fn(() => Promise.reject(failure))
+    const log = vi.fn()
+    const res = await controller(c, store, { log }).handle(req())
+    expect(await res.text()).toBe('from ari')
+    expect(log).toHaveBeenCalledWith('Could not save the ARI container config hash', failure)
+    expect(c.handle.setInactivityTimeout).toHaveBeenCalledTimes(1)
+    expect(c.handle.monitor).toHaveBeenCalledTimes(1)
+  })
+
   it('starts again after the container exited (e.g. idle timeout)', async () => {
     const c = fakeContainer()
     const log = vi.fn()

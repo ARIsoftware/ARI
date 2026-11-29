@@ -105,16 +105,39 @@ export const vercelConfigureRequestSchema = z.object({
   adminPassword: adminPasswordSchema,
 })
 
-// Body for /api/setup/cloudflare-configure — the Cloudflare Containers branch
-// of the /welcome wizard. The API token is used once server-side and never
-// stored or logged. accountId is only sent when the token can't list the
-// account that runs ARI; the GitHub repo fields only when Workers Builds
-// can't report the repository.
 const githubNameSchema = z
   .string()
   .trim()
   .max(100)
   .regex(/^[A-Za-z0-9._-]+$/, 'Use only letters, numbers, ".", "_" and "-"')
+
+/**
+ * A branch name typed into the setup wizard. It is saved as GITHUB_BRANCH and
+ * becomes part of GitHub API paths (`/git/refs/heads/<branch>`), so besides
+ * the allowed characters it follows git's ref rules that matter in a path:
+ * no `..`, no empty or dot-led segments (so no leading, trailing or double
+ * slash) and no `.lock` or `.` ending.
+ */
+export const githubBranchSchema = z
+  .string()
+  .trim()
+  .max(255)
+  .regex(/^[A-Za-z0-9._/-]+$/, 'Invalid branch name')
+  .refine(
+    (branch) =>
+      !branch.includes('..') &&
+      !branch.endsWith('.') &&
+      branch
+        .split('/')
+        .every((part) => part !== '' && !part.startsWith('.') && !part.endsWith('.lock')),
+    'Invalid branch name',
+  )
+
+// Body for /api/setup/cloudflare-configure — the Cloudflare Containers branch
+// of the /welcome wizard. The API token is used once server-side and never
+// stored or logged. accountId is only sent when the token can't list the
+// account that runs ARI; the GitHub repo fields only when Workers Builds
+// can't report the repository.
 export const cloudflareConfigureRequestSchema = z.object({
   cloudflareToken: envSafeString(300).min(1, 'Cloudflare API token is required'),
   databaseUrl: envSafeString(2000).optional(),
@@ -129,12 +152,7 @@ export const cloudflareConfigureRequestSchema = z.object({
   githubToken: envSafeString(300).optional(),
   githubRepoOwner: githubNameSchema.optional(),
   githubRepoName: githubNameSchema.optional(),
-  githubBranch: z
-    .string()
-    .trim()
-    .max(255)
-    .regex(/^[A-Za-z0-9._/-]+$/, 'Invalid branch name')
-    .optional(),
+  githubBranch: githubBranchSchema.optional(),
 })
 
 // Return the first validation error message from a Zod schema, or null if the

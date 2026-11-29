@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import {
   AccountNotFoundError,
   buildCloudflareSecretPlan,
+  configuredWorkerNames,
+  findPlainTextConflicts,
   CloudflareApiError,
   getBuildRepository,
   isAccountOwnedToken,
@@ -425,5 +427,34 @@ describe('buildCloudflareSecretPlan', () => {
     expect(plan).not.toHaveProperty('BETTER_AUTH_URL')
     expect(plan).not.toHaveProperty('NEXT_PUBLIC_APP_URL')
     expect(plan).not.toHaveProperty('GITHUB_BRANCH')
+  })
+})
+
+describe('configuredWorkerNames', () => {
+  it('adds every non-empty environment value to the stored secret names', () => {
+    const names = configuredWorkerNames(new Set(['DATABASE_URL']), {
+      GITHUB_REPO_OWNER: 'noam',
+      BETTER_AUTH_URL: '',
+      NEXT_PUBLIC_APP_URL: undefined,
+    })
+    expect([...names].sort()).toEqual(['DATABASE_URL', 'GITHUB_REPO_OWNER'])
+  })
+})
+
+describe('findPlainTextConflicts', () => {
+  const plan = { DATABASE_URL: 'x', ARI_FIRST_RUN_ADMIN_EMAIL: 'a@b.c', GITHUB_TOKEN: 't' }
+
+  it('flags plan entries that exist only as environment values (plain-text variables)', () => {
+    expect(
+      findPlainTextConflicts(plan, new Set(['DATABASE_URL']), {
+        DATABASE_URL: 'postgres://stored-secret',
+        ARI_FIRST_RUN_ADMIN_EMAIL: 'old@example.com',
+        GITHUB_TOKEN: '',
+      }),
+    ).toEqual(['ARI_FIRST_RUN_ADMIN_EMAIL'])
+  })
+
+  it('finds nothing on a fresh Worker', () => {
+    expect(findPlainTextConflicts(plan, new Set(), {})).toEqual([])
   })
 })

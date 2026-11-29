@@ -347,3 +347,31 @@ export function buildCloudflareSecretPlan(
   }
   return plan
 }
+
+/**
+ * Names the Worker already has configured: its secrets plus the plain-text
+ * variables added in the dashboard. The secrets listing omits variables, but
+ * the Worker passes every string binding to the container, so they show up
+ * in ARI's own environment.
+ */
+export function configuredWorkerNames(
+  secretNames: Set<string>,
+  env: Record<string, string | undefined>,
+): Set<string> {
+  const names = new Set(secretNames)
+  for (const [name, value] of Object.entries(env)) if (value) names.add(name)
+  return names
+}
+
+/**
+ * Plan entries that collide with a plain-text variable of the same name.
+ * A secret can replace a secret, but Cloudflare won't give a secret the name
+ * of an existing variable.
+ */
+export function findPlainTextConflicts(
+  plan: Record<string, string>,
+  secretNames: Set<string>,
+  env: Record<string, string | undefined>,
+): string[] {
+  return Object.keys(plan).filter((name) => !secretNames.has(name) && !!env[name])
+}

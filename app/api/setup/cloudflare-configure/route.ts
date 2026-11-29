@@ -11,6 +11,8 @@ import {
   AccountNotFoundError,
   buildCloudflareSecretPlan,
   CloudflareApiError,
+  configuredWorkerNames,
+  findPlainTextConflicts,
   getBuildRepository,
   isAccountOwnedToken,
   listWorkerSecretNames,
@@ -62,7 +64,10 @@ registry.registerPath({
 })
 
 export async function POST(request: NextRequest) {
-  if (!checkRateLimit(`cloudflare-configure:${getClientIp(request)}`, 3)) {
+  // Higher than vercel-configure's 3: the wizard can need several round trips
+  // here (it asks for an account ID or the GitHub repo only when the server
+  // can't work them out), and the token gate runs before any outbound DB check.
+  if (!checkRateLimit(`cloudflare-configure:${getClientIp(request)}`, 10)) {
     return NextResponse.json(
       { error: 'Rate limit exceeded. Please try again later.' },
       { status: 429 },
@@ -212,8 +217,22 @@ export async function POST(request: NextRequest) {
         issuedAt: String(Date.now()),
         github,
       },
-      existingNames,
+      // Values the user set by hand (secrets or dashboard variables) win.
+      configuredWorkerNames(existingNames, process.env),
     )
+    const conflicts = findPlainTextConflicts(plan, existingNames, process.env)
+    if (conflicts.length > 0) {
+      const one = conflicts.length === 1
+      return NextResponse.json(
+        {
+          error:
+            `${conflicts.join(', ')} ${one ? 'is set as a plain-text variable' : 'are set as plain-text variables'} ` +
+            `on your Worker, so ARI can't save ${one ? 'it as a secret' : 'them as secrets'}. ` +
+            `Delete ${one ? 'it' : 'them'} under Workers & Pages → your Worker → Settings → Variables and Secrets, then try again.`,
+        },
+        { status: 400 },
+      )
+    }
     await putWorkerSecrets(data.cloudflareToken, worker, plan)
 
     return NextResponse.json({

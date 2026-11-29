@@ -24,6 +24,10 @@
  *                not an error — such tables are read through `withAdminDb` or
  *                the raw pool only (as every current caller already does).
  *                Scanned in route files AND every lib/ file (root + modules).
+ *   5. PUBLIC-ORIGIN — route handlers never build an absolute URL (redirect,
+ *                OAuth return address) from the request: under `next start`
+ *                (Cloudflare Containers) its origin is the bind address
+ *                `http://0.0.0.0:3000`. They use getPublicOrigin() instead.
  *
  * Per-user vs shared is derived from the RLS policies themselves:
  * `app.can_access_shared()` in a table's policies → shared; policies built on
@@ -41,6 +45,7 @@
 import { describe, it, expect } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 
 const REPO_ROOT = path.resolve(__dirname, '../..')
 
@@ -184,7 +189,7 @@ const customModules = discoverModules('modules-custom')
 
 interface Violation {
   file: string
-  rule: 'auth' | 'filter' | 'stamp' | 'deny-all'
+  rule: 'auth' | 'filter' | 'stamp' | 'deny-all' | 'public-origin'
   message: string
 }
 
@@ -469,6 +474,80 @@ describe('route security scan — modules-custom (warn-only)', () => {
     if (violations.length > 0) {
       console.warn(
         `\n⚠ route-security-scan: ${violations.length} potential issue(s) in modules-custom ` +
+          `(not failing the suite):${format(violations)}\n`,
+      )
+    }
+    expect(true).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// PUBLIC-ORIGIN — absolute URLs in route handlers
+// ---------------------------------------------------------------------------
+
+// A heuristic: it catches the request used directly as an origin or URL base,
+// not a value passed through a variable. proxy.ts is not a route handler —
+// Next rewrites its redirects to relative ones.
+const REQUEST_ORIGIN_PATTERNS: Array<[RegExp, string]> = [
+  [/\bnextUrl\.origin\b/, '`nextUrl.origin` is the server bind address under `next start`'],
+  [/new URL\([^()]*,\s*(?:request|req)\.(?:url|nextUrl)\b/, 'URL resolved against the request URL'],
+  [/\.redirect\(\s*(?:request|req)\.(?:url|nextUrl)\b/, 'redirect to the request URL'],
+]
+
+function publicOriginViolations(roots: string[]): Violation[] {
+  const violations: Violation[] = []
+  for (const root of roots) {
+    for (const file of walk(path.resolve(REPO_ROOT, root), (p) => /route\.tsx?$/.test(p))) {
+      const src = stripTsComments(read(file))
+      for (const [pattern, why] of REQUEST_ORIGIN_PATTERNS) {
+        if (pattern.test(src)) {
+          violations.push({
+            file: path.relative(REPO_ROOT, file),
+            rule: 'public-origin',
+            message: `${why} — build absolute URLs with getPublicOrigin() (lib/public-origin.ts)`,
+          })
+        }
+      }
+    }
+  }
+  return violations
+}
+
+describe('route security scan — absolute URLs use the public origin', () => {
+  it('app/ and modules-core route handlers never derive one from the request', () => {
+    const violations = publicOriginViolations(['app', ...coreModules.map((m) => m.rel)])
+    expect(violations, format(violations)).toEqual([])
+  })
+
+  it('detects the request used as an origin or URL base', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-public-origin-scan-'))
+    try {
+      fs.writeFileSync(
+        path.join(tmp, 'route.ts'),
+        [
+          "const a = NextResponse.redirect(new URL('/x', request.url))",
+          'const b = `${request.nextUrl.origin}/cb`',
+          'const c = NextResponse.redirect(req.nextUrl)',
+        ].join('\n'),
+      )
+      expect(publicOriginViolations([tmp]).map((v) => v.message.split(' — ')[0])).toEqual(
+        REQUEST_ORIGIN_PATTERNS.map(([, why]) => why),
+      )
+      fs.writeFileSync(
+        path.join(tmp, 'route.ts'),
+        "const ok = NextResponse.redirect(new URL('/x', getPublicOrigin(request)))\nconst q = new URL(request.url).searchParams",
+      )
+      expect(publicOriginViolations([tmp])).toEqual([])
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('modules-custom route handlers (warn-only)', () => {
+    const violations = publicOriginViolations(customModules.map((m) => m.rel))
+    if (violations.length > 0) {
+      console.warn(
+        `\n⚠ route-security-scan: ${violations.length} absolute-URL issue(s) in modules-custom ` +
           `(not failing the suite):${format(violations)}\n`,
       )
     }
