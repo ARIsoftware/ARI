@@ -16,6 +16,10 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 - On Vercel, installing a module with npm dependencies now adds them to the `package.json` on your GitHub branch instead of the deployment's own copy. Before, a second install made before the first one's rebuild finished removed the first module's dependencies again.
 
+### Sign-in
+
+- When sign-in fails because ARI's database is missing columns it needs, the sign-in page now says ARI needs a restart instead of "Could not connect to database". This can happen when an update is installed while ARI is running: the new version expects database changes that ARI only applies when it starts, and until then every sign-in fails. If the message persists after a restart, the server log names the missing columns. A database that really can't be reached still shows "Could not connect to database".
+
 ### Timeline
 
 - The chart now ends five days after your last event instead of drawing empty days all the way to 2040. If today is later than every event, it ends five days after today. Events can still be dated up to Dec 31, 2040; the chart grows when you add a later one.

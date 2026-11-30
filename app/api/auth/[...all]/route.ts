@@ -1,5 +1,10 @@
 import { auth } from "@/lib/auth"
 import { toNextJsHandler } from "better-auth/next-js"
+import {
+  AUTH_DATABASE_UNAVAILABLE,
+  AUTH_RESTART_REQUIRED,
+  withAuthFailureResponse,
+} from "@/lib/auth-failure"
 import { z } from "zod"
 import { BetterAuthRequestSchema, BetterAuthResponseSchema } from "@/lib/openapi/app-schemas"
 import { registry } from "@/lib/openapi/registry"
@@ -15,6 +20,18 @@ const betterAuthPathParam = z.object({
 const BETTER_AUTH_DESCRIPTION =
   'Better Auth catch-all. Handles every /api/auth/* endpoint (sign-in, sign-up, get-session, list-sessions, etc.). Request and response shapes are owned by Better Auth — see https://www.better-auth.com/docs for the full surface.'
 
+const authFailureResponse = {
+  description: 'The database cannot be reached, or ARI needs a restart to finish an update',
+  content: {
+    'application/json': {
+      schema: z.object({
+        code: z.enum([AUTH_RESTART_REQUIRED, AUTH_DATABASE_UNAVAILABLE]),
+        message: z.string(),
+      }),
+    },
+  },
+}
+
 registry.registerPath({
   method: 'get',
   path: '/api/auth/{path}',
@@ -26,6 +43,7 @@ registry.registerPath({
   responses: {
     200: { description: 'Better Auth response', content: { 'application/json': { schema: BetterAuthResponseSchema } } },
     401: { description: 'Unauthorized', content: { 'application/json': { schema: ErrorResponseSchema } } },
+    503: authFailureResponse,
   },
 })
 
@@ -44,7 +62,13 @@ registry.registerPath({
     200: { description: 'Better Auth response', content: { 'application/json': { schema: BetterAuthResponseSchema } } },
     400: { description: 'Bad request', content: { 'application/json': { schema: ErrorResponseSchema } } },
     401: { description: 'Unauthorized', content: { 'application/json': { schema: ErrorResponseSchema } } },
+    503: authFailureResponse,
   },
 })
 
-export const { GET, POST } = toNextJsHandler(auth)
+const handlers = toNextJsHandler(auth)
+
+// A failed schema check escapes Better Auth's own error handling; this turns it
+// into a response the sign-in form can explain (see lib/auth-failure.ts).
+export const GET = (request: Request) => withAuthFailureResponse(() => handlers.GET(request))
+export const POST = (request: Request) => withAuthFailureResponse(() => handlers.POST(request))

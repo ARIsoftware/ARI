@@ -11,6 +11,11 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { InputOTP, InputOTPGroup, InputOTPSlot } from '@/components/ui/input-otp'
 import { Shield, ArrowLeft } from 'lucide-react'
 import type { BootstrapStatus } from '@/lib/types/bootstrap'
+import {
+  AUTH_DATABASE_UNAVAILABLE,
+  AUTH_FAILURE_MESSAGES,
+  AUTH_RESTART_REQUIRED,
+} from '@/lib/auth-failure'
 
 // Statuses that should NOT be cached because they're transient — the user
 // can fix the underlying issue (set env vars, restart server, fix DB url)
@@ -116,8 +121,12 @@ export function AuthForm({ mode }: AuthFormProps) {
       if (res.error) {
         if (res.error.status === 429) {
           setError("Too many login attempts. We've temporarily paused login attempts to keep your account safe. Please wait 5 minutes and try again.")
-        } else if (res.error.status === 500 || res.error.message?.includes('ECONNREFUSED') || res.error.message?.includes('connection')) {
-          setError('Could not connect to database. Ensure that it is running and try again.')
+        } else if (res.error.code === AUTH_RESTART_REQUIRED) {
+          setError(AUTH_FAILURE_MESSAGES[AUTH_RESTART_REQUIRED])
+        } else if (res.error.code === AUTH_DATABASE_UNAVAILABLE || res.error.status === 500 || res.error.message?.includes('ECONNREFUSED') || res.error.message?.includes('connection')) {
+          // A bare 500 is most likely the database too: once the schema check
+          // has passed, Better Auth answers a lost connection with an empty 500.
+          setError(AUTH_FAILURE_MESSAGES[AUTH_DATABASE_UNAVAILABLE])
         } else {
           setError('Invalid email or password')
         }
@@ -132,7 +141,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         window.location.href = '/dashboard'
       }
     } catch {
-      setError('Could not connect to database. Ensure that it is running and try again.')
+      setError(AUTH_FAILURE_MESSAGES[AUTH_DATABASE_UNAVAILABLE])
       setLoading(false)
     }
   }
