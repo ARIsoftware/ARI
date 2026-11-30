@@ -10,7 +10,7 @@
  * Called by install.sh after Homebrew + Node.js are bootstrapped.
  */
 
-import { execSync, exec as execCb, spawn } from 'child_process';
+import { execSync, exec as execCb, spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
@@ -60,6 +60,8 @@ const DEFAULT_INSTALL_DIR = path.join(os.homedir(), 'ARI');
 // otherwise break out of the quoted --override string. Freshly generated
 // passwords already match this alphabet. Anything else → generate fresh.
 const SAFE_PG_PASSWORD_RE = /^[A-Za-z0-9_-]{8,64}$/;
+// True when POSTGRES_PASSWORD was made up by this run rather than inherited.
+let POSTGRES_PASSWORD_GENERATED = false;
 const POSTGRES_PASSWORD = (() => {
   const inherited = (() => {
     if (process.env.ARI_POSTGRES_PASSWORD) return process.env.ARI_POSTGRES_PASSWORD;
@@ -77,6 +79,7 @@ const POSTGRES_PASSWORD = (() => {
     if (SAFE_PG_PASSWORD_RE.test(inherited)) return inherited;
     console.warn('  Ignoring inherited Postgres password (unsupported characters); generating a fresh one.');
   }
+  POSTGRES_PASSWORD_GENERATED = true;
   return crypto.randomBytes(12).toString('base64').replace(/[+/=]/g, '');
 })();
 
@@ -174,6 +177,57 @@ function findWindowsPostgresVersions() {
   } catch {
     return [];
   }
+}
+
+// EDB names its Windows service postgresql-x64-<version> and starts it with
+// `pg_ctl.exe runservice -N "<name>" -D "<data dir>"`. Takes the JSON that
+// `Get-CimInstance Win32_Service | Select-Object Name,State,PathName |
+// ConvertTo-Json` prints (an object for one service, an array for several).
+function parseWindowsPostgresServices(json) {
+  let parsed;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return [];
+  }
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  const services = [];
+  for (const s of list) {
+    const match = /^postgresql-x64-(\d+(?:\.\d+)?)$/.exec(s?.Name ?? '');
+    if (!match) continue;
+    const dir = /\s-D\s+(?:"([^"]+)"|(\S+))/.exec(s.PathName ?? '');
+    services.push({
+      service: s.Name,
+      version: match[1],
+      dataDir: dir ? dir[1] ?? dir[2] : null,
+      running: s.State === 'Running',
+    });
+  }
+  return services;
+}
+
+// The Postgres install the recovery steps should name: a running service first
+// (it holds port 5432, so it's the one that rejected our password), then any
+// service, then the newest version folder on disk, then 17 — the version this
+// installer installs. Newest wins within each group.
+function pickWindowsPostgres(services, versions) {
+  const newest = (list) => [...list].sort((a, b) => parseFloat(b.version) - parseFloat(a.version))[0];
+  const found = newest(services.filter(s => s.running)) ?? newest(services);
+  const version = found?.version ?? versions[0] ?? '17';
+  return {
+    version,
+    service: found?.service ?? `postgresql-x64-${version}`,
+    dataDir: found?.dataDir ?? `${WIN_POSTGRES_BASE}\\${version}\\data`,
+  };
+}
+
+function detectWindowsPostgres() {
+  const json = run(
+    'powershell -NoProfile -Command "Get-CimInstance Win32_Service | ' +
+    "Where-Object Name -like 'postgresql-x64-*' | " +
+    'Select-Object Name,State,PathName | ConvertTo-Json -Compress"',
+  );
+  return pickWindowsPostgres(json ? parseWindowsPostgresServices(json) : [], findWindowsPostgresVersions());
 }
 
 function ensureWindowsPostgresPath() {
@@ -445,6 +499,23 @@ function isYes(answer, defaultYes) {
   const value = String(answer).trim().toLowerCase();
   if (value === '') return defaultYes;
   return value === 'y' || value === 'yes';
+}
+
+// Like askQuestion, without echoing what is typed. Not trimmed: spaces can
+// be part of a password.
+function askSecret(prompt) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    let muted = false;
+    const write = rl._writeToOutput.bind(rl);
+    rl._writeToOutput = (text) => { if (!muted) write(text); };
+    rl.question(prompt, (answer) => {
+      rl.close();
+      process.stdout.write('\n');
+      resolve(answer);
+    });
+    muted = true;
+  });
 }
 
 async function askYesNo(question, defaultYes = true) {
@@ -1493,14 +1564,8 @@ async function runSetupSql(targetDir, databaseUrl) {
   if (!fs.existsSync(setupSqlPath)) return false;
 
   try {
-    const pg = cjsRequire(path.join(targetDir, 'node_modules', 'pg'));
     const sql = fs.readFileSync(setupSqlPath, 'utf8');
-    // Same SSL rule as the app (lib/db/pool.ts sslConfigFor): plain for local
-    // databases, TLS without CA verification for hosted ones.
-    const ssl = databaseUrl.includes('127.0.0.1') || databaseUrl.includes('localhost')
-      ? false
-      : { rejectUnauthorized: false };
-    const client = new pg.Client({ connectionString: databaseUrl, ssl });
+    const client = pgClientFor(targetDir, databaseUrl);
     await client.connect();
     await client.query(sql);
     await client.end();
@@ -1566,62 +1631,161 @@ function spawnShellAsync(cmdString, opts = {}) {
   });
 }
 
-// Printed when the Windows installer detects an EDB no-op password mismatch
-// (winget --force re-runs the EDB installer, but EDB unattended mode silently
-// no-ops on existing installs — so --superpassword we just passed never reached
-// the running service). Hoisted out of setupLocalPostgres to keep that function
-// scannable.
-function printWindowsAuthRecovery() {
-  console.log(`  ${SYM_CROSS} ${red("Postgres is running but our password didn't authenticate.")}`);
-  console.log(`  ${dim('This usually means PostgreSQL was already installed on this machine')}`);
-  console.log(`  ${dim('and winget did not replay --superpassword on re-install. The running')}`);
-  console.log(`  ${dim('service still has the password from the original install.')}`);
+// Printed on Windows when no postgres password that works was given: the
+// PostgreSQL already installed here keeps the password it was installed with
+// (winget's --superpassword never reaches an existing install). Hoisted out
+// of windowsAdminAccess() to keep it scannable.
+// `pg` is what pickWindowsPostgres() returns: the install that rejected us.
+function printWindowsAuthRecovery(pg) {
+  console.log(`  ${SYM_CROSS} ${red("Couldn't sign in to PostgreSQL as postgres.")}`);
+  console.log(`  ${dim('PostgreSQL was already installed on this machine, with its own password.')}`);
+  console.log(`  ${dim('Re-run this installer in a terminal and type that password when asked,')}`);
+  console.log(`  ${dim('or set ARI_POSTGRES_PASSWORD to it. ARI does not save it.')}`);
   console.log('');
-  console.log(`  ${dim('Recovery options:')}`);
+  console.log(`  ${dim("If nobody knows that password:")}`);
   console.log(`  ${dim('  1. Uninstall PostgreSQL and re-run this installer:')}`);
-  console.log(`  ${dim('       winget uninstall PostgreSQL.PostgreSQL.17')}`);
+  console.log(`  ${dim(`       winget uninstall PostgreSQL.PostgreSQL.${pg.version}`)}`);
   console.log(`  ${dim('     Warning: this affects every database in this PostgreSQL, including')}`);
   console.log(`  ${dim('     ones other apps use. Back them up first (pg_dumpall).')}`);
   console.log('');
   console.log(`  ${dim('  2. Reset the postgres password manually (as Administrator):')}`);
-  console.log(`  ${dim('       Stop-Service postgresql-x64-17')}`);
-  console.log(`  ${dim('       # In C:\\Program Files\\PostgreSQL\\17\\data\\pg_hba.conf,')}`);
+  console.log(`  ${dim(`       Stop-Service ${pg.service}`)}`);
+  console.log(`  ${dim(`       # In ${pg.dataDir}\\pg_hba.conf,`)}`);
   console.log(`  ${dim('       # change "scram-sha-256" → "trust" on host/local lines.')}`);
-  console.log(`  ${dim('       Start-Service postgresql-x64-17')}`);
+  console.log(`  ${dim(`       Start-Service ${pg.service}`)}`);
   console.log(`  ${dim('       psql -U postgres -h 127.0.0.1 -d postgres -c \"ALTER USER postgres PASSWORD \'<pwd>\';\"')}`);
   console.log(`  ${dim('       # Revert pg_hba.conf, restart service.')}`);
-  console.log(`  ${dim('       # Update DATABASE_URL in .env.local with the new password.')}`);
+  console.log(`  ${dim('       # Then re-run this installer and enter the new password.')}`);
 }
 
-function writeInstallerEnvFile(targetDir, { dbMode, dbUrl }) {
-  const secret = crypto.randomBytes(32).toString('base64');
-  const lines = [
-    '# ARI Environment Configuration',
-    '# Generated by ARI installer',
-    '',
-    `ARI_DB_MODE=${dbMode}`,
-    '',
-  ];
+// SYNC: formatEnvValue() and upsertEnvVars() are copies of the ones in
+// lib/env-file.ts, which this standalone file cannot import.
+// tests/unit/scripts/install.test.ts runs both copies on the same input.
+function formatEnvValue(value) {
+  const sanitized = value.replace(/[\x00\r\n]/g, '');
+  if (sanitized === '') return '';
+  if (/^[A-Za-z0-9_\-./:@]+$/.test(sanitized)) return sanitized;
+  const escaped = sanitized.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
 
-  if (dbUrl) {
-    lines.push('# Database', `DATABASE_URL=${dbUrl}`, 'DATABASE_POOL_MAX=', '');
+// Upsert KEY=VALUE pairs in a dotenv-format string. null value removes the key.
+function upsertEnvVars(source, updates) {
+  const lines = source.split(/\r?\n/);
+  const seen = new Set();
+
+  const result = [];
+  for (const line of lines) {
+    const match = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=/);
+    if (match && Object.prototype.hasOwnProperty.call(updates, match[1])) {
+      const key = match[1];
+      seen.add(key);
+      const nextValue = updates[key];
+      if (nextValue === null) {
+        continue;
+      }
+      result.push(`${key}=${formatEnvValue(nextValue)}`);
+      continue;
+    }
+    result.push(line);
   }
 
-  lines.push(
-    '# Better Auth',
-    `BETTER_AUTH_SECRET=${secret}`,
-    'BETTER_AUTH_URL=http://localhost:3000',
-    '',
-    '# App URL',
-    'NEXT_PUBLIC_APP_URL=http://localhost:3000',
-    '',
-    '# Backup operations',
-    'ALLOW_BACKUP_OPERATIONS=true',
-    '',
-  );
+  const appended = [];
+  for (const [key, value] of Object.entries(updates)) {
+    if (seen.has(key) || value === null) continue;
+    appended.push(`${key}=${formatEnvValue(value)}`);
+  }
 
+  if (appended.length > 0) {
+    while (result.length > 0 && result[result.length - 1].trim() === '') {
+      result.pop();
+    }
+    if (result.length > 0) {
+      result.push('');
+    }
+    result.push(...appended);
+  }
+
+  let output = result.join('\n');
+  if (!output.endsWith('\n')) output += '\n';
+  return output;
+}
+
+// The value of `key` in dotenv text, unquoted; null when the key is absent.
+function readEnvValue(text, key) {
+  let value = null;
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*([A-Z_][A-Z0-9_]*)\s*=(.*)$/.exec(line);
+    if (match && match[1] === key) value = match[2].trim();
+  }
+  if (value === null) return null;
+  const doubleQuoted = /^"(.*)"(?:\s+#.*)?$/.exec(value);
+  if (doubleQuoted) return doubleQuoted[1].replace(/\\(["\\])/g, '$1');
+  const singleQuoted = /^'(.*)'(?:\s+#.*)?$/.exec(value);
+  if (singleQuoted) return singleQuoted[1];
+  return value.replace(/\s+#.*$/, '');
+}
+
+function readTextFile(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+// Writes .env.local for the chosen database mode. An existing file is updated
+// in place, after a backup: only ARI_DB_MODE and DATABASE_URL change, and an
+// existing BETTER_AUTH_SECRET is never replaced — it keys the encryption of
+// stored API keys (lib/crypto.ts), so a new one would make them unreadable.
+// `dbUrl` null keeps the DATABASE_URL already there only while the mode
+// stays the same.
+function writeInstallerEnvFile(targetDir, { dbMode, dbUrl = null }) {
   const envLocalPath = path.join(targetDir, '.env.local');
-  fs.writeFileSync(envLocalPath, lines.join('\n'), { mode: 0o600 });
+  const newSecret = () => crypto.randomBytes(32).toString('base64');
+  const existing = readTextFile(envLocalPath);
+
+  let content;
+  if (existing !== null) {
+    const updates = { ARI_DB_MODE: dbMode };
+    // A database from another mode isn't this mode's: drop it, so /welcome
+    // asks again instead of ARI quietly running on the old one. A file
+    // without ARI_DB_MODE predates it and keeps what it has.
+    const previousMode = readEnvValue(existing, 'ARI_DB_MODE');
+    if (dbUrl) updates.DATABASE_URL = dbUrl;
+    else if (previousMode && previousMode !== dbMode) updates.DATABASE_URL = null;
+    if (!readEnvValue(existing, 'BETTER_AUTH_SECRET')) updates.BETTER_AUTH_SECRET = newSecret();
+    content = upsertEnvVars(existing, updates);
+    if (content === existing) return;
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    fs.copyFileSync(envLocalPath, path.join(targetDir, `.env.local-backup-${timestamp}`));
+  } else {
+    const lines = [
+      '# ARI Environment Configuration',
+      '# Generated by ARI installer',
+      '',
+      `ARI_DB_MODE=${dbMode}`,
+      '',
+    ];
+    if (dbUrl) {
+      lines.push('# Database', `DATABASE_URL=${dbUrl}`, 'DATABASE_POOL_MAX=', '');
+    }
+    lines.push(
+      '# Better Auth',
+      `BETTER_AUTH_SECRET=${newSecret()}`,
+      'BETTER_AUTH_URL=http://localhost:3000',
+      '',
+      '# App URL',
+      'NEXT_PUBLIC_APP_URL=http://localhost:3000',
+      '',
+      '# Backup operations',
+      'ALLOW_BACKUP_OPERATIONS=true',
+      '',
+    );
+    content = lines.join('\n');
+  }
+
+  fs.writeFileSync(envLocalPath, content, { mode: 0o600 });
   try { fs.chmodSync(envLocalPath, 0o600); } catch { /* overwrite keeps old mode otherwise */ }
 }
 
@@ -1653,6 +1817,333 @@ async function chooseDatabaseMode() {
   return 'postgres';
 }
 
+// ── ARI's own database login (Linux and Windows) ─────────────────────────────
+//
+// ARI connects as role "ari", the owner of database "ari". It may create
+// roles, which lib/db/app-role.ts needs to set up the restricted ari_app role,
+// and set session_replication_role, which setup.sql and backup import set.
+// PostgreSQL 15+ can grant that one setting, so "ari" is not a superuser
+// there; older versions cannot, so there it is one. The postgres superuser is
+// used only to create it — through sudo on Linux, with its password on
+// Windows — and that password is never saved. macOS keeps Homebrew's setup,
+// where the user's own account is the superuser.
+
+const ARI_DB_ROLE = 'ari';
+const ARI_DB_NAME = 'ari';
+// Marks the role as made by this installer, so a re-run never takes over
+// another app's login that happens to be called "ari".
+const ARI_DB_ROLE_COMMENT = 'ARI database login, created by the ARI installer';
+
+function ariDatabaseUrl(password, database = ARI_DB_NAME) {
+  return `postgresql://${ARI_DB_ROLE}:${encodeURIComponent(password)}@127.0.0.1:5432/${database}`;
+}
+
+// The ari role's password from .env.local text, when its DATABASE_URL uses
+// that role. Only shell-inert values are trusted, like POSTGRES_PASSWORD.
+function ariPasswordFromEnv(text) {
+  const url = readEnvValue(text, 'DATABASE_URL');
+  const match = url && /^postgres(?:ql)?:\/\/ari:([^@]+)@/.exec(url);
+  if (!match) return null;
+  try {
+    const password = decodeURIComponent(match[1]);
+    return SAFE_PG_PASSWORD_RE.test(password) ? password : null;
+  } catch {
+    return null;
+  }
+}
+
+function generateDbPassword() {
+  return crypto.randomBytes(18).toString('base64url');
+}
+
+// The SCRAM-SHA-256 verifier Postgres stores for `password`, in the format of
+// libpq's PQencryptPasswordConn. Sending this instead of the password keeps
+// the password out of the server log, which records CREATE/ALTER ROLE
+// statements verbatim when log_statement is set.
+function scramVerifier(password, salt = crypto.randomBytes(16), iterations = 4096) {
+  const salted = crypto.pbkdf2Sync(password, salt, iterations, 32, 'sha256');
+  const hmac = (key, text) => crypto.createHmac('sha256', key).update(text).digest();
+  const storedKey = crypto.createHash('sha256').update(hmac(salted, 'Client Key')).digest();
+  const serverKey = hmac(salted, 'Server Key');
+  return `SCRAM-SHA-256$${iterations}:${salt.toString('base64')}$${storedKey.toString('base64')}:${serverKey.toString('base64')}`;
+}
+
+// One `psql -tA` row of the state query in readAriDatabaseState().
+function parseAriDatabaseState(row) {
+  const [roleExists, ownsOtherDatabases, roleIsOurs, serverVersion, owner = ''] = row.trim().split('|');
+  return {
+    roleExists: roleExists === 't',
+    ownsOtherDatabases: ownsOtherDatabases === 't',
+    roleIsOurs: roleIsOurs === 't',
+    serverVersion: Number(serverVersion),
+    owner: owner || null,
+  };
+}
+
+// What to do with database "ari". One that belongs to another role and holds
+// anything is somebody's data: the installer leaves it alone.
+function decideDatabaseAction({ owner, objectCount }) {
+  if (!owner) return 'create';
+  if (owner === ARI_DB_ROLE) return 'use';
+  if (objectCount === 0) return 'adopt';
+  return 'refuse';
+}
+
+// What to do with role "ari". Its password is changed only when nothing can
+// depend on the old one: only a role this installer made and that owns no
+// other database, and not while another ARI install's data is in "ari".
+function planAriRole({ roleExists, workingPassword, roleIsOurs, ownsOtherDatabases, databaseInUse }) {
+  if (!roleExists) return 'create';
+  if (workingPassword) return 'keep';
+  if (!roleIsOurs || ownsOtherDatabases) return 'refuse-not-ours';
+  if (databaseInUse) return 'refuse-in-use';
+  return 'reset';
+}
+
+// The superuser statements for planAriRole()'s and decideDatabaseAction()'s
+// answers, one per psql run: CREATE DATABASE can't share a transaction.
+// `serverVersion` is server_version_num (150000 = PostgreSQL 15).
+function ariSetupSql(roleAction, dbAction, verifier, serverVersion) {
+  const canGrantSetting = serverVersion >= 150000;
+  const privileges = canGrantSetting ? 'LOGIN CREATEROLE' : 'LOGIN SUPERUSER';
+  const statements = [];
+  if (roleAction === 'create') {
+    statements.push(
+      `CREATE ROLE ${ARI_DB_ROLE} ${privileges} PASSWORD '${verifier}'; ` +
+      `COMMENT ON ROLE ${ARI_DB_ROLE} IS '${ARI_DB_ROLE_COMMENT}';`,
+    );
+  } else if (roleAction === 'reset') {
+    statements.push(`ALTER ROLE ${ARI_DB_ROLE} ${privileges} PASSWORD '${verifier}';`);
+  } else {
+    statements.push(`ALTER ROLE ${ARI_DB_ROLE} ${privileges};`);
+  }
+  if (canGrantSetting) {
+    statements.push(`GRANT SET ON PARAMETER session_replication_role TO ${ARI_DB_ROLE};`);
+  }
+  if (dbAction === 'create') {
+    statements.push(`CREATE DATABASE ${ARI_DB_NAME} OWNER ${ARI_DB_ROLE};`);
+  } else if (dbAction === 'adopt') {
+    statements.push(`ALTER DATABASE ${ARI_DB_NAME} OWNER TO ${ARI_DB_ROLE};`);
+  }
+  return statements;
+}
+
+function isLocalDatabaseUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return ['', 'localhost', '127.0.0.1', '[::1]', '::1'].includes(host);
+  } catch {
+    return false;
+  }
+}
+
+function pgClientFor(targetDir, databaseUrl) {
+  const pg = cjsRequire(path.join(targetDir, 'node_modules', 'pg'));
+  // Same SSL rule as the app (lib/db/pool.ts sslConfigFor): plain for local
+  // databases, TLS without CA verification for hosted ones.
+  const ssl = isLocalDatabaseUrl(databaseUrl) ? false : { rejectUnauthorized: false };
+  return new pg.Client({ connectionString: databaseUrl, ssl, connectionTimeoutMillis: 5000 });
+}
+
+async function canConnect(targetDir, databaseUrl) {
+  let client;
+  try {
+    client = pgClientFor(targetDir, databaseUrl);
+    await client.connect();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try { await client?.end(); } catch { /* already closed */ }
+  }
+}
+
+// Runs SQL as the postgres superuser: peer auth through sudo on Linux, its
+// password over TCP on Windows. The SQL goes in on stdin, so nothing in it
+// shows up in process listings. Returns psql's output; throws with its error.
+function adminSql(admin, sql, database = 'postgres') {
+  const psql = `psql -X -q -tA -v ON_ERROR_STOP=1 -d ${database}`;
+  const cmd = admin.password === undefined
+    ? `sudo -u postgres ${psql}`
+    : `${psql} -w -h 127.0.0.1 -U postgres`;
+  const env = admin.password === undefined ? process.env : { ...process.env, PGPASSWORD: admin.password };
+  try {
+    // cwd: the postgres user can't read most home folders, and psql warns.
+    return execSync(cmd, { input: sql, env, cwd: os.tmpdir(), encoding: 'utf8', stdio: 'pipe' }).trim();
+  } catch (e) {
+    throw new Error(String(e.stderr || e.message).trim());
+  }
+}
+
+function readAriDatabaseState(admin) {
+  const state = parseAriDatabaseState(adminSql(admin, `
+    SELECT
+      EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ARI_DB_ROLE}'),
+      EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+              WHERE r.rolname = '${ARI_DB_ROLE}' AND d.datname <> '${ARI_DB_NAME}'),
+      COALESCE((SELECT shobj_description(oid, 'pg_authid') = '${ARI_DB_ROLE_COMMENT}'
+                FROM pg_roles WHERE rolname = '${ARI_DB_ROLE}'), false),
+      current_setting('server_version_num'),
+      (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '${ARI_DB_NAME}');
+  `));
+  // Anything in it at all: schemas besides public, or tables, views,
+  // sequences or functions in public.
+  const objectCount = state.owner
+    ? Number(adminSql(admin, `
+        SELECT
+          (SELECT count(*) FROM pg_namespace
+            WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\\_%')
+          + (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public')
+          + (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'public');
+      `, ARI_DB_NAME))
+    : 0;
+  return { ...state, objectCount };
+}
+
+// sudo asks for the user's password here, in the open, rather than under a
+// spinner later on.
+function linuxAdminAccess() {
+  if (spawnSync('sudo', ['-v'], { stdio: 'inherit' }).status === 0) return {};
+  console.log(`  ${SYM_CROSS} ${red('sudo is needed to create ARI\'s database login.')}`);
+  return null;
+}
+
+// The postgres password on Windows: the one this installer gave a fresh
+// PostgreSQL, else the one the user types. Null when there is none that works.
+async function windowsAdminAccess() {
+  const probe = (password) => {
+    try {
+      execSync('psql -X -w -h 127.0.0.1 -U postgres -d postgres -c "SELECT 1"', {
+        env: { ...process.env, PGPASSWORD: password },
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+      return 'ok';
+    } catch (e) {
+      const message = String(e.stderr || e.message).trim();
+      return /password authentication failed|no password supplied/i.test(message) ? 'auth' : message;
+    }
+  };
+
+  const first = probe(POSTGRES_PASSWORD);
+  if (first === 'ok') {
+    return { password: POSTGRES_PASSWORD, generatedPassword: POSTGRES_PASSWORD_GENERATED ? POSTGRES_PASSWORD : null };
+  }
+  if (first !== 'auth') {
+    console.log(`  ${SYM_CROSS} ${red('Could not connect to PostgreSQL as postgres.')}`);
+    console.log(`  ${dim(first.split('\n').slice(0, 3).join('\n  '))}`);
+    return null;
+  }
+
+  if (process.stdin.isTTY) {
+    console.log(`  ${SYM_WARN} ${yellow('PostgreSQL is already installed here, with its own postgres password.')}`);
+    console.log(`  ${dim('ARI uses it once to create its own "ari" login, and does not save it.')}`);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const password = await askSecret(`  ${dim('postgres password (Enter to skip):')} `);
+      if (!password) break;
+      if (probe(password) === 'ok') return { password };
+      console.log(`  ${SYM_CROSS} ${red("That password didn't work.")}`);
+    }
+  }
+  printWindowsAuthRecovery(detectWindowsPostgres());
+  return null;
+}
+
+async function initializeSchema(targetDir, databaseUrl, result) {
+  const spinner = new Spinner();
+  spinner.start('Initializing database schema…');
+  try {
+    const ok = await runSetupSql(targetDir, databaseUrl);
+    if (ok) {
+      spinner.success('Database schema initialized');
+      result.schemaInitialized = true;
+    } else {
+      spinner.error('setup.sql not found');
+    }
+  } catch (err) {
+    spinner.error('Failed to initialize database schema');
+    console.log(`  ${dim(err.message.split('\n').slice(0, 3).join('\n  '))}`);
+  }
+}
+
+// Linux and Windows: create (or reuse) role "ari" and database "ari", and
+// return the DATABASE_URL to use — null when that couldn't be done, after
+// saying why.
+async function setUpAriDatabase(targetDir, isWin) {
+  const admin = isWin ? await windowsAdminAccess() : linuxAdminAccess();
+  if (!admin) return null;
+
+  const spinner = new Spinner();
+  spinner.start('Setting up the "ari" database login…');
+  try {
+    const state = readAriDatabaseState(admin);
+    const dbAction = decideDatabaseAction(state);
+    if (dbAction === 'refuse') {
+      spinner.error(`A database named "ari" already exists, owned by "${state.owner}", with data in it`);
+      console.log(`  ${dim('The installer leaves it alone. If it belongs to an earlier ARI install, copy')}`);
+      console.log(`  ${dim(`that install's DATABASE_URL into ${path.join(targetDir, '.env.local')}.`)}`);
+      return null;
+    }
+
+    // A re-run of this install has the role's password in its own .env.local.
+    // Another install's password is never borrowed: two installs sharing one
+    // database, each with its own BETTER_AUTH_SECRET, can't read each other's
+    // encrypted values.
+    const candidate = ariPasswordFromEnv(readTextFile(path.join(targetDir, '.env.local')) ?? '');
+    let workingPassword = null;
+    if (state.roleExists && candidate) {
+      const database = state.owner ? ARI_DB_NAME : 'postgres';
+      if (await canConnect(targetDir, ariDatabaseUrl(candidate, database))) workingPassword = candidate;
+    }
+
+    const roleAction = planAriRole({
+      roleExists: state.roleExists,
+      workingPassword,
+      roleIsOurs: state.roleIsOurs,
+      ownsOtherDatabases: state.ownsOtherDatabases,
+      databaseInUse: dbAction === 'use' && state.objectCount > 0,
+    });
+    if (roleAction === 'refuse-not-ours') {
+      spinner.error('PostgreSQL already has a login named "ari" that this installer did not create');
+      console.log(`  ${dim('The installer will not change it. Set DATABASE_URL in')}`);
+      console.log(`  ${dim(`${path.join(targetDir, '.env.local')} to a database of your choice.`)}`);
+      return null;
+    }
+    if (roleAction === 'refuse-in-use') {
+      spinner.error('Database "ari" already holds another ARI install\'s data');
+      console.log(`  ${dim('The installer will not share it or change its password. Keep using that')}`);
+      console.log(`  ${dim('install, or set DATABASE_URL in')} ${dim(path.join(targetDir, '.env.local'))}`);
+      console.log(`  ${dim('to a different database.')}`);
+      return null;
+    }
+
+    const password = workingPassword ?? generateDbPassword();
+    for (const sql of ariSetupSql(roleAction, dbAction, scramVerifier(password), state.serverVersion)) {
+      adminSql(admin, sql);
+    }
+    // Password logins over TCP can still be refused by pg_hba.conf, e.g.
+    // "ident" on Fedora/RHEL. Say so now rather than fail in setup.sql.
+    if (!(await canConnect(targetDir, ariDatabaseUrl(password)))) {
+      spinner.error('PostgreSQL refused the "ari" login from 127.0.0.1');
+      console.log(`  ${dim('Its pg_hba.conf must allow password logins (scram-sha-256) on host lines')}`);
+      console.log(`  ${dim('for 127.0.0.1/32. Change that, reload PostgreSQL and re-run this installer.')}`);
+      return null;
+    }
+    spinner.success(dbAction === 'create' ? 'Database "ari" created' : 'Database "ari" ready');
+    if (admin.generatedPassword) {
+      console.log(`  ${SYM_WARN} ${yellow(`PostgreSQL's postgres password, set by this install: ${admin.generatedPassword}`)}`);
+      console.log(`  ${dim('ARI does not need it and has not saved it. Keep it somewhere safe.')}`);
+    }
+    return ariDatabaseUrl(password);
+  } catch (e) {
+    spinner.error('Could not set up the "ari" database');
+    console.log(`  ${dim(e.message.split('\n').slice(0, 3).join('\n  '))}`);
+    return null;
+  }
+}
+
 async function setupLocalPostgres(targetDir) {
   console.log('');
   hr();
@@ -1681,33 +2172,19 @@ async function setupLocalPostgres(targetDir) {
     ensureWindowsAriBinPath();
   }
 
-  const isLinux = PLATFORM === 'linux';
   const isWin = PLATFORM === 'win32';
-  // On Windows we authenticate with the password we set during winget install.
-  const childEnv = isWin ? { ...process.env, PGPASSWORD: POSTGRES_PASSWORD } : process.env;
-  // Use 127.0.0.1 explicitly on Windows: pg_hba.conf is host-based on IPv4.
-  const hostArg = isWin ? '-h 127.0.0.1' : '';
-  const userArg = isWin ? '-U postgres' : '';
-  const sudo = isLinux ? 'sudo -u postgres ' : '';
   const pgIsReadyCmd = isWin ? 'pg_isready -h 127.0.0.1 -q' : 'pg_isready -q';
 
-  // Compute the target DATABASE_URL up front. We persist it to .env.local on
-  // every exit path (success or failure) so the user always has a working
-  // starting point — /welcome and ./ari doctor can take over even if a later
-  // step (createdb, setup.sql) fails.
-  const dbUrl = isWin
-    ? `postgresql://postgres:${encodeURIComponent(POSTGRES_PASSWORD)}@127.0.0.1:5432/ari`
-    : isLinux
-      ? 'postgresql://postgres@localhost:5432/ari'
-      : 'postgresql://localhost:5432/ari';
-
-  const writeIncompleteEnv = () => {
+  // .env.local is written on every exit path, so /welcome and ./ari doctor can
+  // take over when a step fails. Null keeps any DATABASE_URL already there.
+  const writeEnv = (dbUrl) => {
     writeInstallerEnvFile(targetDir, { dbMode: 'postgres', dbUrl });
-    console.log(`  ${SYM_DASH} .env.local generated (database setup incomplete)`);
+    if (result.schemaInitialized) console.log(`  ${SYM_CHECK} .env.local written`);
+    else console.log(`  ${SYM_DASH} .env.local written (database setup incomplete)`);
   };
 
   // 1. Check if PostgreSQL is running
-  const pgReady = run(pgIsReadyCmd, { env: childEnv }) !== null;
+  const pgReady = run(pgIsReadyCmd) !== null;
 
   if (!pgReady) {
     console.log(`  ${SYM_DASH} PostgreSQL is not running. Attempting to start…`);
@@ -1719,7 +2196,7 @@ async function setupLocalPostgres(targetDir) {
       run('sudo systemctl start postgresql');
     }
     // Re-check
-    const now = run(pgIsReadyCmd, { env: childEnv }) !== null;
+    const now = run(pgIsReadyCmd) !== null;
     if (!now) {
       console.log(`  ${SYM_CROSS} ${red('Could not start PostgreSQL.')}`);
       if (PLATFORM === 'darwin') {
@@ -1727,99 +2204,81 @@ async function setupLocalPostgres(targetDir) {
         console.log(`  ${dim('You may need to add PostgreSQL to your PATH:')}`);
         console.log(`  ${dim('export PATH="/opt/homebrew/opt/postgresql@17/bin:$PATH"')}`);
       } else if (isWin) {
-        console.log(`  ${dim('Try: net start postgresql-x64-17  (or open Services.msc)')}`);
-        writeIncompleteEnv();
+        console.log(`  ${dim(`Try: net start ${detectWindowsPostgres().service}  (or open Services.msc)`)}`);
       } else {
         console.log(`  ${dim('Try: sudo systemctl start postgresql')}`);
       }
+      writeEnv(null);
       return result;
     }
   }
   console.log(`  ${SYM_CHECK} PostgreSQL is running`);
   result.pgReady = true;
 
-  // Windows only: probe auth with PGPASSWORD before doing anything that relies
-  // on it. If EDB Postgres was already installed (e.g. from a previous failed
-  // run or a pre-existing PostgreSQL.PostgreSQL.17 install), `winget --force`
-  // re-runs the installer but EDB's unattended mode silently no-ops on
-  // existing installs — so --superpassword we just passed never reached the
-  // running service, and the freshly-generated POSTGRES_PASSWORD won't auth.
-  // Detect this now and surface a clear recovery path instead of failing
-  // silently at createdb later.
-  if (isWin) {
-    try {
-      await runAsync(`psql ${userArg} ${hostArg} -d postgres -w -c "SELECT 1"`, { env: childEnv });
-    } catch (e) {
-      // Only claim "EDB no-op password mismatch" when the error is actually an
-      // auth failure. Other probe failures (psql missing, connection refused)
-      // get a generic message and fall through to createdb's own diagnostics.
-      if (/password authentication failed|FATAL:/i.test(e.message)) {
-        printWindowsAuthRecovery();
-        writeIncompleteEnv();
-        return result;
-      }
-    }
-  }
-
-  // 2. Create database (platform-aware)
-  const spinner = new Spinner();
-  spinner.start('Creating database…');
-
-  const dbListCmd = [sudo.trim(), 'psql', userArg, hostArg, '-lqt'].filter(Boolean).join(' ');
-  const dbList = run(dbListCmd, { env: childEnv }) || '';
-  const dbExists = dbList.split('\n').some(line => line.trim().startsWith('ari ') || line.trim().startsWith('ari|'));
-
-  if (dbExists) {
-    spinner.success('Database "ari" already exists');
-  } else {
-    const createCmd = [sudo.trim(), 'createdb', userArg, hostArg, 'ari'].filter(Boolean).join(' ');
-    try {
-      await runAsync(createCmd, { env: childEnv });
-      spinner.success('Database "ari" created');
-    } catch (e) {
-      spinner.error('Failed to create database "ari"');
-      console.log(`  ${dim(e.message.split('\n').slice(0, 3).map(l => l.trim()).filter(Boolean).join('\n  '))}`);
-      // Homebrew's postgresql@17 data dir is shared across all macOS user accounts,
-      // but only the OS user that first ran `brew install` exists as a PG role.
-      // A second macOS account hits "role <username> does not exist" here.
-      if (PLATFORM === 'darwin' && /role .* does not exist/i.test(e.message)) {
-        const me = process.env.USER || '<your-username>';
-        console.log('');
-        console.log(`  ${yellow('Your macOS account has no PostgreSQL role.')}`);
-        console.log(`  ${dim('The Homebrew Postgres cluster was initialized by a different macOS user,')}`);
-        console.log(`  ${dim('so role "' + me + '" does not exist in it.')}`);
-        console.log('');
-        console.log(`  ${dim('Easiest fix: re-run this installer and pick "Local Supabase" or "Supabase Cloud" instead.')}`);
-        console.log(`  ${dim('Or, from the original macOS account that installed Postgres, run:  createuser -s ' + me)}`);
-      }
-      console.log(`  ${dim('Try manually: ' + createCmd)}`);
-      if (isWin) writeIncompleteEnv();
+  if (PLATFORM === 'darwin') {
+    if (!(await createMacDatabase())) {
+      writeEnv(null);
       return result;
     }
+    result.dbCreated = true;
+    const dbUrl = 'postgresql://localhost:5432/ari';
+    await initializeSchema(targetDir, dbUrl, result);
+    writeEnv(dbUrl);
+    return result;
+  }
+
+  // 2. Keep a local DATABASE_URL that already works: every install set up
+  // before ARI had its own role, or by hand, keeps the database it has.
+  const existingUrl = readEnvValue(readTextFile(path.join(targetDir, '.env.local')) ?? '', 'DATABASE_URL');
+  let dbUrl = null;
+  if (existingUrl && isLocalDatabaseUrl(existingUrl) && await canConnect(targetDir, existingUrl)) {
+    console.log(`  ${SYM_CHECK} Using the database already set in .env.local`);
+    dbUrl = existingUrl;
+  } else {
+    dbUrl = await setUpAriDatabase(targetDir, isWin);
+  }
+  if (!dbUrl) {
+    writeEnv(null);
+    return result;
   }
   result.dbCreated = true;
-
-  // 3. Run setup.sql
-  spinner.start('Initializing database schema…');
-  try {
-    const ok = await runSetupSql(targetDir, dbUrl);
-    if (ok) {
-      spinner.success('Database schema initialized');
-      result.schemaInitialized = true;
-    } else {
-      spinner.error('setup.sql not found');
-    }
-  } catch (err) {
-    spinner.error('Failed to initialize database schema');
-    console.log(`  ${dim(err.message.split('\n').slice(0, 3).join('\n  '))}`);
-  }
-
-  // 4. Write .env.local with ARI_DB_MODE and DATABASE_URL
-  spinner.start('Writing .env.local…');
-  writeInstallerEnvFile(targetDir, { dbMode: 'postgres', dbUrl });
-  spinner.success('.env.local generated');
-
+  await initializeSchema(targetDir, dbUrl, result);
+  writeEnv(dbUrl);
   return result;
+}
+
+// macOS: Homebrew's PostgreSQL makes the user's own account its superuser.
+async function createMacDatabase() {
+  const spinner = new Spinner();
+  spinner.start('Creating database…');
+  const dbList = run('psql -lqt') || '';
+  if (dbList.split('\n').some(line => line.trim().startsWith('ari ') || line.trim().startsWith('ari|'))) {
+    spinner.success('Database "ari" already exists');
+    return true;
+  }
+  try {
+    await runAsync('createdb ari');
+    spinner.success('Database "ari" created');
+    return true;
+  } catch (e) {
+    spinner.error('Failed to create database "ari"');
+    console.log(`  ${dim(e.message.split('\n').slice(0, 3).map(l => l.trim()).filter(Boolean).join('\n  '))}`);
+    // Homebrew's postgresql@17 data dir is shared across all macOS user accounts,
+    // but only the OS user that first ran `brew install` exists as a PG role.
+    // A second macOS account hits "role <username> does not exist" here.
+    if (/role .* does not exist/i.test(e.message)) {
+      const me = process.env.USER || '<your-username>';
+      console.log('');
+      console.log(`  ${yellow('Your macOS account has no PostgreSQL role.')}`);
+      console.log(`  ${dim('The Homebrew Postgres cluster was initialized by a different macOS user,')}`);
+      console.log(`  ${dim('so role "' + me + '" does not exist in it.')}`);
+      console.log('');
+      console.log(`  ${dim('Easiest fix: re-run this installer and pick "Local Supabase" or "Supabase Cloud" instead.')}`);
+      console.log(`  ${dim('Or, from the original macOS account that installed Postgres, run:  createuser -s ' + me)}`);
+    }
+    console.log(`  ${dim('Try manually: createdb ari')}`);
+    return false;
+  }
 }
 
 async function setupLocalSupabase(targetDir) {
@@ -2318,14 +2777,30 @@ async function main() {
 // Exported for the tests, which import this file with ARI_INSTALLER_IMPORT_ONLY=1
 // so that it defines everything and runs nothing. Anything else runs the installer.
 export {
+  adminSql,
+  ariDatabaseUrl,
+  ariPasswordFromEnv,
+  ariSetupSql,
   cloneAndSetup,
   concludeInstall,
+  decideDatabaseAction,
   installOutcome,
+  isLocalDatabaseUrl,
   isPathInUse,
   isYes,
   manualCloneCommand,
+  parseAriDatabaseState,
+  parseWindowsPostgresServices,
+  pickWindowsPostgres,
   pinToRelease,
+  planAriRole,
+  printWindowsAuthRecovery,
+  readAriDatabaseState,
+  readEnvValue,
   reportFatal,
+  scramVerifier,
+  upsertEnvVars,
+  writeInstallerEnvFile,
 };
 
 if (process.env.ARI_INSTALLER_IMPORT_ONLY !== '1') {
