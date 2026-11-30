@@ -11,6 +11,7 @@ import {
   todayIso,
   formatShortDate,
   formatEventDate,
+  formatLongDate,
   MONTH_SEGMENTS,
   YEAR_SEGMENTS,
   ALL_DAYS,
@@ -108,6 +109,19 @@ describe('formatEventDate', () => {
   it('appends the year outside the current year', () => {
     expect(formatEventDate('2027-12-30', '2026-11-05')).toBe('Dec 30, 2027')
     expect(formatEventDate('2026-09-08', '2027-01-01')).toBe('Sep 8, 2026')
+  })
+})
+
+describe('formatLongDate', () => {
+  it('always includes the year', () => {
+    expect(formatLongDate('2027-04-10')).toBe('Apr 10, 2027')
+    expect(formatLongDate(TIMELINE_START)).toBe('Sep 1, 2026')
+  })
+
+  it('rebuilds the fixed range label', () => {
+    expect(`${formatLongDate(TIMELINE_START)} – ${formatLongDate(TIMELINE_END)}`).toBe(
+      TIMELINE_RANGE_LABEL
+    )
   })
 })
 

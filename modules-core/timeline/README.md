@@ -1,6 +1,6 @@
 # Timeline
 
-A horizontal timeline of your events across a fixed range: **Sep 1, 2026 – Dec 31, 2040**.
+A horizontal timeline of your events. Events can be dated within a fixed range, **Sep 1, 2026 – Dec 31, 2040**; the chart runs from the start of that range to five days after your last event or today, whichever is later, and never past Dec 31, 2040.
 
 - Every day gets a small vertical tick in a cycling shade of blue.
 - Days with an event get a tall line with a dot and the event's name and date above it.

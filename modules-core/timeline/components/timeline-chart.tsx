@@ -11,7 +11,7 @@
  * across light and dark themes; page chrome stays on semantic theme tokens.
  */
 
-import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { AlertCircle, Loader2, Maximize, Minus, Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
@@ -19,16 +19,17 @@ import type { TimelineEvent } from '../types'
 import {
   TIMELINE_START,
   TIMELINE_END,
-  TIMELINE_RANGE_LABEL,
   TOTAL_DAYS,
   ALL_DAYS,
   MONTH_SEGMENTS,
   YEAR_SEGMENTS,
   dayIndexOf,
   formatEventDate,
+  formatLongDate,
   todayIso,
   visibleDayCount,
 } from '../lib/timeline-range'
+import { estimateTextWidth, keepInside, layoutAxisLabels } from '../lib/label-layout'
 
 interface TimelineChartProps {
   events: TimelineEvent[]
@@ -52,10 +53,19 @@ const ISOLATED_TIER = 1
 // px reserved under the baseline for the day numbers and month labels.
 const BASELINE = 108
 
-// Label sizing used for collision estimates (mirrors the classes below).
-const LABEL_MAX_W = 270
+// Label sizing used for collision and edge estimates (mirrors the classes below).
+const LABEL_MAX_W = 270 // max-w of the event name line
 const LABEL_CHAR_W = 9.5 // avg px per character at text-lg font-semibold
+const LABEL_EM = 18 // text-lg: a wide character (CJK, emoji)
+const DATE_CHAR_W = 7.5 // avg px per character of the date line (text-sm)
+const LABEL_PAD_X = 16 // px-2 on the label button
 const LABEL_GAP = 12
+// Month and year labels: avg px per character at text-sm font-medium with
+// 0.25em letter spacing, and the least space between two of them.
+const AXIS_CHAR_W = 13
+const AXIS_GAP = 8
+// px-4 around the chart box: room an edge axis label may use.
+const CHART_PAD_X = 16
 
 // Zoom = horizontal room per day tick, in px. The chart draws only the days in
 // use (visibleDayCount: up to the last event plus a buffer) and scrolls
@@ -70,8 +80,9 @@ const ZOOM_STORAGE_KEY = 'ari-timeline-zoom'
 type ZoomSpacing = number | 'fit'
 
 // Below this many px per day the day ticks, day numbers and month labels have
-// no room (the whole range 'fit' into a viewport is well under 1px/day), so
-// the axis switches to an overview: month-start ticks and year labels.
+// no room (a timeline running years ahead, 'fit' into a viewport, gets well
+// under 1px/day), so the axis switches to an overview: month-start ticks and
+// year labels.
 const DAY_DETAIL_MIN_SPACING = 6
 
 // SSR-safe read of the persisted zoom level (server snapshot = null so the
@@ -87,10 +98,31 @@ function getServerZoom(): string | null {
   return null
 }
 
+// Today comes from the browser's clock. The server's can be on another
+// calendar day (UTC on Vercel), and today decides how many days the axis
+// draws, so the server and hydration renders get null and draw no axis at all
+// rather than one the browser would reject. Re-read on every render, like the
+// plain todayIso() call it replaces.
+function subscribeToNothing() {
+  return () => {}
+}
+function getServerToday(): string | null {
+  return null
+}
+
 const NUMBERED_DAYS = new Set([1, 5, 10, 15, 20, 25, 30])
 
-function labelHalfWidth(name: string): number {
-  return Math.min(LABEL_MAX_W, name.length * LABEL_CHAR_W + 16) / 2
+// The label button is as wide as its wider line (name or date) plus padding.
+function labelHalfWidth(name: string, date: string): number {
+  const nameWidth = Math.min(LABEL_MAX_W, estimateTextWidth(name, LABEL_CHAR_W, LABEL_EM))
+  return (Math.max(nameWidth, date.length * DATE_CHAR_W) + LABEL_PAD_X) / 2
+}
+
+// CSS `left` for a label centered at pct% but kept halfWidth px inside both
+// edges of the chart. keepInside() applies the same rule in px for the
+// collision math, so a label is measured where it is drawn.
+function insideChart(pct: number, halfWidth: number): string {
+  return `clamp(${halfWidth}px, ${pct}%, calc(100% - ${halfWidth}px))`
 }
 
 function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick }: TimelineChartProps) {
@@ -110,14 +142,19 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
     persistedZoom = Number(storedZoom)
   }
   const spacing = zoomOverride ?? persistedZoom ?? INITIAL_SPACING
-  // Until the user zooms, every scrollable layout centers today (covers the
-  // first render and the hydration re-render that applies the stored zoom).
+  // Until the events have loaded (or the user zooms), every scrollable layout
+  // centers today: the first render, the hydration re-render that applies the
+  // stored zoom and today, a failed load and its retry, and the render that
+  // brings the events.
   const centerOnToday = useRef(true)
 
   // Track the rendered width so label-collision math works in real pixels.
-  useEffect(() => {
+  // Measured before the first paint too, so no frame is laid out against the
+  // estimate below.
+  useLayoutEffect(() => {
     const el = chartRef.current
     if (!el) return
+    setChartWidth(el.getBoundingClientRect().width)
     const observer = new ResizeObserver((entries) => {
       setChartWidth(entries[0].contentRect.width)
     })
@@ -125,11 +162,11 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
     return () => observer.disconnect()
   }, [])
 
-  const today = todayIso()
+  const today = useSyncExternalStore<string | null>(subscribeToNothing, todayIso, getServerToday)
   // The chart stops shortly after the last event instead of running to 2040.
   const visibleDays = visibleDayCount(
     events.map((event) => event.event_date),
-    today
+    today ?? TIMELINE_START
   )
   const leftPctNum = (index: number) => (index / (visibleDays - 1)) * 100
   const leftPct = (index: number) => `${leftPctNum(index)}%`
@@ -142,14 +179,16 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
       .map((seg) => ({ ...seg, endIndex: Math.min(seg.endIndex, visibleDays - 1) }))
   const months = clip(MONTH_SEGMENTS)
   const years = clip(YEAR_SEGMENTS)
-  const todayInRange = today >= TIMELINE_START && today <= TIMELINE_END
-  const todayIndex = todayInRange ? dayIndexOf(today) : null
+  const todayIndex =
+    today !== null && today >= TIMELINE_START && today <= TIMELINE_END ? dayIndexOf(today) : null
   // If today is past the whole range, everything is in the past.
-  const pastCutoff = todayIndex ?? (today > TIMELINE_END ? TOTAL_DAYS : 0)
+  const pastCutoff = todayIndex ?? (today !== null && today > TIMELINE_END ? TOTAL_DAYS : 0)
 
   // After a zoom change, keep whatever was in the middle of the viewport there.
-  // Before the user has zoomed, bring today (or the start of the range) into
-  // the middle instead.
+  // Before that, bring today (or the start of the range) into the middle until
+  // the events have loaded. From then on the scroll position is the user's:
+  // adding or deleting the latest event changes how many days are drawn, and
+  // must not pull the view back to today.
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el) return
@@ -160,7 +199,11 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
     }
     if (spacing === 'fit' || !centerOnToday.current) return
     el.scrollLeft = ((todayIndex ?? 0) / (visibleDays - 1)) * el.scrollWidth - el.clientWidth / 2
-  }, [spacing, todayIndex, visibleDays])
+    // Loaded = not loading, and either no error or an error on a refetch that
+    // kept earlier events.
+    const loaded = !isLoading && (!isError || events.length > 0)
+    if (loaded && today !== null) centerOnToday.current = false
+  }, [spacing, today, todayIndex, visibleDays, isLoading, isError, events.length])
 
   const changeZoom = (next: ZoomSpacing) => {
     const el = scrollRef.current
@@ -180,13 +223,51 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
   const zoomOutLevel = [...ZOOM_LEVELS].reverse().find((l) => l < effectiveSpacing - 0.5)
   const showDayDetail = effectiveSpacing >= DAY_DETAIL_MIN_SPACING
 
-  const width = chartWidth || visibleDays * DEFAULT_SPACING
+  // Until the ResizeObserver reports, estimate the width the chart will have.
+  const width =
+    chartWidth || visibleDays * (spacing === 'fit' ? DEFAULT_SPACING : spacing)
+
+  // Month and year labels center on their segment. The last segment is usually
+  // cut short, so its label is pushed in from the right edge (it may use the
+  // side padding); where two labels would then overlap, one is left out. The
+  // CSS clamp places a label the same way at the real width.
+  const axisLabels = <T extends { startIndex: number; endIndex: number }>(
+    segments: T[],
+    textOf: (seg: T) => string
+  ) => {
+    const labels = segments.map((seg) => ({
+      seg,
+      text: textOf(seg),
+      pct: leftPctNum((seg.startIndex + seg.endIndex) / 2),
+      halfWidth: (textOf(seg).length * AXIS_CHAR_W) / 2,
+    }))
+    // On overlap the longer segment keeps its label: a cut-short first year
+    // or last month gives way to its full neighbor.
+    const centers = layoutAxisLabels(
+      labels.map(({ seg, pct, halfWidth }) => ({
+        center: (pct / 100) * width,
+        halfWidth,
+        weight: seg.endIndex - seg.startIndex,
+      })),
+      width,
+      CHART_PAD_X,
+      AXIS_GAP
+    )
+    return labels
+      .filter((_, i) => centers[i] !== null)
+      .map(({ seg, text, pct, halfWidth }) => ({
+        key: seg.startIndex,
+        text,
+        left: insideChart(pct, Math.max(0, halfWidth - CHART_PAD_X)),
+      }))
+  }
 
   // Sort by date (id tiebreaker keeps order stable), then assign tiers:
   // isolated events get the tall default; clustered events take the shortest
   // collision-free tier so each subsequent neighbor climbs above the last.
+  // Nothing is placed until today is known (see getServerToday).
   const tierLastRight = TIER_HEIGHTS.map(() => Number.NEGATIVE_INFINITY)
-  const positioned = events
+  const positioned = (today === null ? [] : events)
     .map((event) => ({ event, index: dayIndexOf(event.event_date) }))
     .filter(({ index }) => index >= 0 && index < visibleDays)
     .sort(
@@ -194,8 +275,11 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
         a.event.event_date.localeCompare(b.event.event_date) || a.event.id.localeCompare(b.event.id)
     )
     .map(({ event, index }) => {
-      const x = (leftPctNum(index) / 100) * width
-      const halfW = labelHalfWidth(event.name)
+      const dateLabel = formatEventDate(event.event_date, today ?? '')
+      const halfW = labelHalfWidth(event.name, dateLabel)
+      // Near either edge the label is pushed inward (insideChart), so measure
+      // collisions where it is drawn, not at its day.
+      const x = keepInside((leftPctNum(index) / 100) * width, halfW, width)
       const labelLeft = x - halfW
       let tier = -1
       if (labelLeft >= Math.max(...tierLastRight) + LABEL_GAP) {
@@ -213,12 +297,17 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
         }
       }
       tierLastRight[tier] = Math.max(tierLastRight[tier], x + halfW)
-      return { event, index, lineHeight: TIER_HEIGHTS[tier] }
+      return { event, index, dateLabel, halfW, lineHeight: TIER_HEIGHTS[tier] }
     })
   const eventDayIndexes = new Set(positioned.map(({ index }) => index))
+  const rangeLabel = `${formatLongDate(TIMELINE_START)} – ${formatLongDate(ALL_DAYS[visibleDays - 1].iso)}`
 
   return (
-    <div className="space-y-2" role="group" aria-label={`Timeline, ${TIMELINE_RANGE_LABEL}`}>
+    <div
+      className="space-y-2"
+      role="group"
+      aria-label={today === null ? 'Timeline' : `Timeline, ${rangeLabel}`}
+    >
       {/* Zoom controls */}
       <div className="flex items-center justify-end gap-1">
         <Button
@@ -258,13 +347,17 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
 
       <div ref={scrollRef} className="w-full overflow-x-auto">
       {/* The positioned box is inset by the outer padding so children placed at
-          left: 100% don't spill past the padding box and trigger a scrollbar. */}
+          left: 100% don't spill past the padding box and trigger a scrollbar.
+          Labels are kept inside the box by estimated widths. One wider than
+          estimated (a wide theme font such as 8-Bit) is clipped at the edge
+          rather than widening the scroll area, which would add a scrollbar in
+          Fit mode and throw off the centering math. */}
       <div
-        className="h-[630px] px-4"
+        className="h-[630px] overflow-x-clip px-4"
         style={spacing === 'fit' ? undefined : { minWidth: visibleDays * spacing }}
       >
         <div ref={chartRef} className="relative h-full">
-        {showDayDetail ? (
+        {today === null ? null : showDayDetail ? (
           <>
             {/* Day ticks (decorative) */}
             <div aria-hidden="true">
@@ -301,13 +394,13 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
                   </span>
                 )
               })}
-              {months.map((seg) => (
+              {axisLabels(months, (seg) => seg.label).map(({ key, text, left }) => (
                 <span
-                  key={seg.startIndex}
+                  key={key}
                   className="absolute -translate-x-1/2 whitespace-nowrap text-sm font-medium tracking-[0.25em] text-muted-foreground/60"
-                  style={{ left: leftPct((seg.startIndex + seg.endIndex) / 2), bottom: 12 }}
+                  style={{ left, bottom: 12 }}
                 >
-                  {seg.label}
+                  {text}
                 </span>
               ))}
             </div>
@@ -327,13 +420,13 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
                   style={{ left: leftPct(seg.startIndex), bottom: BASELINE, height: seg.month === 1 ? 36 : 20 }}
                 />
               ))}
-              {years.map((seg) => (
+              {axisLabels(years, (seg) => String(seg.year)).map(({ key, text, left }) => (
                 <span
-                  key={seg.year}
-                  className="absolute -translate-x-1/2 text-sm font-medium tabular-nums tracking-[0.25em] text-muted-foreground/60"
-                  style={{ left: leftPct((seg.startIndex + seg.endIndex) / 2), bottom: 12 }}
+                  key={key}
+                  className="absolute -translate-x-1/2 whitespace-nowrap text-sm font-medium tabular-nums tracking-[0.25em] text-muted-foreground/60"
+                  style={{ left, bottom: 12 }}
                 >
-                  {seg.year}
+                  {text}
                 </span>
               ))}
             </div>
@@ -355,7 +448,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
         )}
 
         {/* Events: tall line, dot on top, clickable label above */}
-        {positioned.map(({ event, index, lineHeight }) => {
+        {positioned.map(({ event, index, dateLabel, halfW, lineHeight }) => {
           const isPast = index < pastCutoff
           // Optimistic rows aren't editable until the server assigns a real id.
           const isTemp = event.id.startsWith('temp-')
@@ -386,10 +479,13 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
                 onClick={() => onEventClick(event)}
                 disabled={isTemp}
                 title={event.name}
-                aria-label={`Edit event: ${event.name}, ${formatEventDate(event.event_date, today)}`}
-                className="absolute -translate-x-1/2 rounded-md px-2 py-1 text-center outline-none transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none"
+                aria-label={`Edit event: ${event.name}, ${dateLabel}`}
+                // w-max: an absolutely placed box is only as wide as the room
+                // between its left and the chart's right edge, which near the
+                // edge is half the label; without it the date line wraps.
+                className="absolute w-max -translate-x-1/2 rounded-md px-2 py-1 text-center outline-none transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none"
                 style={{
-                  left: `clamp(5rem, ${leftPctNum(index)}%, calc(100% - 5rem))`,
+                  left: insideChart(leftPctNum(index), halfW),
                   bottom: BASELINE + lineHeight + 14,
                 }}
               >
@@ -407,7 +503,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
                     isPast ? 'text-muted-foreground/40' : 'text-muted-foreground'
                   )}
                 >
-                  {formatEventDate(event.event_date, today)}
+                  {dateLabel}
                 </span>
               </button>
             </div>
@@ -432,7 +528,7 @@ function TimelineChartInner({ events, isLoading, isError, onRetry, onEventClick 
             </Button>
           </div>
         )}
-        {!isLoading && !isError && positioned.length === 0 && (
+        {!isLoading && !isError && today !== null && positioned.length === 0 && (
           <p className="absolute inset-x-0 top-24 text-center text-sm text-muted-foreground">
             No events yet — click &ldquo;Add Event&rdquo; to put your first one on the timeline.
           </p>

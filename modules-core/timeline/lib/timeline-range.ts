@@ -2,7 +2,8 @@
  * Timeline module - fixed date range and pure date helpers.
  *
  * Events may be dated anywhere in a FIXED range (Sep 1, 2026 – Dec 31, 2040) per
- * the module spec. The chart draws only the part of it that is in use — see
+ * the module spec. The chart draws only the part of it that is in use: from the
+ * start of the range to just after the last event or today — see
  * visibleDayCount(). All dates are handled as 'YYYY-MM-DD' strings and mapped to
  * UTC-midnight milliseconds so day math is immune to DST shifts.
  */
@@ -85,14 +86,17 @@ export function formatShortDate(iso: string): string {
   return `${MONTH_SHORT[month - 1]} ${day}`
 }
 
+/** '2027-04-10' → 'Apr 10, 2027' */
+export function formatLongDate(iso: string): string {
+  return `${formatShortDate(iso)}, ${iso.slice(0, 4)}`
+}
+
 /**
  * Event label date: 'Sep 8' inside the current year, 'Sep 8, 2027' outside it,
  * so a multi-year timeline never shows an ambiguous month/day alone.
  */
 export function formatEventDate(iso: string, today: string): string {
-  const short = formatShortDate(iso)
-  const year = iso.slice(0, 4)
-  return year === today.slice(0, 4) ? short : `${short}, ${year}`
+  return iso.slice(0, 4) === today.slice(0, 4) ? formatShortDate(iso) : formatLongDate(iso)
 }
 
 export interface MonthSegment {

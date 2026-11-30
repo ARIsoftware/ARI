@@ -3,9 +3,10 @@
 /**
  * Timeline Module - Main Page
  *
- * Horizontal timeline of the user's events across a fixed range
- * (Sep 1, 2026 – Dec 31, 2040). Rendered via the catch-all module route,
- * so it MUST use a default export.
+ * Horizontal timeline of the user's events, which can be dated within a fixed
+ * range (Sep 1, 2026 – Dec 31, 2040); the chart ends five days after the last
+ * event or today, whichever is later, and never past the end of the range.
+ * Rendered via the catch-all module route, so it MUST use a default export.
  *
  * Route: /timeline
  */
@@ -23,7 +24,9 @@ export default function TimelinePage() {
   const { enabled: quotesEnabled, loading: quotesLoading } = useModuleEnabled('quotes')
   const { data: randomQuote } = useRandomQuote(quotesEnabled && !quotesLoading)
 
-  const { data: events = [], isLoading, isError, refetch } = useTimelineEvents()
+  // isPending, not isLoading: a first load paused offline has no events yet
+  // either, and must show the spinner rather than "No events yet".
+  const { data: events = [], isPending, isError, refetch } = useTimelineEvents()
 
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editingEvent, setEditingEvent] = useState<TimelineEvent | null>(null)
@@ -56,7 +59,7 @@ export default function TimelinePage() {
 
       <TimelineChart
         events={events}
-        isLoading={isLoading}
+        isLoading={isPending}
         isError={isError}
         onRetry={refetch}
         onEventClick={openEdit}
