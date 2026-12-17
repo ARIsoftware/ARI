@@ -1676,15 +1676,16 @@ function upsertEnvVars(source, updates) {
 
   const result = [];
   for (const line of lines) {
-    const match = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=/);
-    if (match && Object.prototype.hasOwnProperty.call(updates, match[1])) {
-      const key = match[1];
+    // dotenv also accepts an `export ` prefix; such a line is updated in place.
+    const match = line.match(/^\s*(export\s+)?([A-Z_][A-Z0-9_]*)\s*=/);
+    if (match && Object.prototype.hasOwnProperty.call(updates, match[2])) {
+      const key = match[2];
       seen.add(key);
       const nextValue = updates[key];
       if (nextValue === null) {
         continue;
       }
-      result.push(`${key}=${formatEnvValue(nextValue)}`);
+      result.push(`${match[1] ? 'export ' : ''}${key}=${formatEnvValue(nextValue)}`);
       continue;
     }
     result.push(line);
@@ -1715,7 +1716,7 @@ function upsertEnvVars(source, updates) {
 function readEnvValue(text, key) {
   let value = null;
   for (const line of text.split(/\r?\n/)) {
-    const match = /^\s*([A-Z_][A-Z0-9_]*)\s*=(.*)$/.exec(line);
+    const match = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=(.*)$/.exec(line);
     if (match && match[1] === key) value = match[2].trim();
   }
   if (value === null) return null;

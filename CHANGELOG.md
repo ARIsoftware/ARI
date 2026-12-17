@@ -12,6 +12,14 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 - Installing a module with npm dependencies on Cloudflare commits an updated `pnpm-lock.yaml` along with `package.json`, so the rebuild that follows doesn't fail on an outdated lockfile.
 - Today's Brief's Google sign-in now returns you to ARI's configured address instead of the server's internal one, which sent you to a dead `0.0.0.0:3000` page on Cloudflare.
 
+### Installer
+
+- On Linux and Windows, ARI now connects to PostgreSQL with its own login, `ari`, which owns the `ari` database and has a generated password. It is not a superuser on PostgreSQL 15 and later. The `postgres` password is never changed or saved. On Windows, if PostgreSQL was already installed with a password the installer doesn't know, it asks for it once (or reads `ARI_POSTGRES_PASSWORD`) instead of stopping. macOS is unchanged.
+- The installer never touches an `ari` database that already holds someone else's data, or an `ari` login it didn't create; it explains what it found and stops the database step.
+- A `DATABASE_URL` in `.env.local` that already connects is kept as it is, so re-running the installer doesn't change a working install.
+- Re-running the installer now updates an existing `.env.local` in place, after a backup, instead of replacing it. Its `BETTER_AUTH_SECRET` is kept; before, a new one made the API keys ARI stores unreadable.
+- On Windows, the "couldn't sign in to PostgreSQL" help names the PostgreSQL version and data folder actually installed instead of assuming version 17.
+
 ### Modules
 
 - On Vercel, installing a module with npm dependencies now adds them to the `package.json` on your GitHub branch instead of the deployment's own copy. Before, a second install made before the first one's rebuild finished removed the first module's dependencies again.

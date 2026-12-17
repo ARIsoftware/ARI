@@ -367,6 +367,7 @@ describe("ARI's own database login", () => {
     ['DATABASE_URL=postgresql://ari:short@127.0.0.1:5432/ari', null],
     ['DATABASE_URL=postgresql://ari:has%20space1@127.0.0.1:5432/ari', null],
     ['DATABASE_URL=postgresql://ari:%E0%A4%A@127.0.0.1:5432/ari', null],
+    ['export DATABASE_URL=postgresql://ari:abc-DEF_123@127.0.0.1:5432/ari', 'abc-DEF_123'],
     ['OTHER=1', null],
   ])('reads the ari password from %j', (text, expected) => {
     expect(installer.ariPasswordFromEnv(`# x\n${text}\n`)).toBe(expected)
@@ -522,6 +523,7 @@ describe('.env.local, as the installer writes it', () => {
     ['A=1\r\n# note\r\nB=2', { B: null }],
     ['', { A: 'has space', B: 'quote"and\\slash' }],
     ['A=1\n\n\n', { Z: 'line\nbreak' }],
+    ['export A=1\n  export B=2\nC=3\n', { A: 'x', B: null, C: 'y' }],
   ])('merges like lib/env-file.ts does: %j', (source, updates) => {
     expect(installer.upsertEnvVars(source, updates)).toBe(upsertEnvVars(source, updates))
   })
@@ -535,6 +537,7 @@ describe('.env.local, as the installer writes it', () => {
     ["KEY='single quoted'", 'single quoted'],
     ['KEY=bare # comment', 'bare'],
     ['KEY="quoted" # comment', 'quoted'],
+    ['export KEY=exported', 'exported'],
     ['OTHER=1', null],
   ])('reads a value from %j', (text, expected) => {
     expect(installer.readEnvValue(text, 'KEY')).toBe(expected)
