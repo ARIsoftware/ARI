@@ -202,9 +202,9 @@ export function SecurityTab({
           <CardContent>
             <div className="flex items-start justify-between rounded-lg border p-4">
               <div className="pr-4">
-                <p className="text-sm font-medium">Share anonymous usage statistics</p>
+                <p className="text-sm font-medium">Share usage statistics</p>
                 <p className="text-sm text-muted-foreground">
-                  Sends a single ping on server startup containing a data/time, ARI version, platform, truncated IP addresses (e.g., 70.5.5.x), and the configured account email address (used only for basic instance identification).
+                  Sends a ping on the first sign-in, on each server startup, and once a day while ARI is running. Each ping contains a date/time, ARI version, platform, truncated IP addresses (e.g., 70.5.5.x), and the configured account email address (used only for basic instance identification).
                 </p>
               </div>
               <Switch

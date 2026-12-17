@@ -61,6 +61,7 @@ vi.mock('@/lib/telemetry/instance', () => ({
 vi.mock('@/lib/telemetry/send-tv-connect', () => ({
   sendTvConnect: (...args: unknown[]) => mockSendTvConnect5(...args),
 }))
+vi.mock('@/lib/telemetry/heartbeat', () => ({ rescheduleHeartbeat: vi.fn() }))
 
 import { auth } from '@/lib/auth'
 

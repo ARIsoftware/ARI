@@ -724,7 +724,7 @@ CREATE TRIGGER brainstorm_edges_user_id_immutable
   EXECUTE FUNCTION app.prevent_user_id_reassignment();
 
 -- ================================================================
--- ARI INSTANCE (per-install identity for anonymous telemetry)
+-- ARI INSTANCE (per-install identity for usage telemetry)
 -- ================================================================
 
 CREATE TABLE IF NOT EXISTS "ari_instance" (
@@ -736,6 +736,9 @@ CREATE TABLE IF NOT EXISTS "ari_instance" (
 );
 
 ALTER TABLE "ari_instance" ADD COLUMN IF NOT EXISTS "first_signin_pinged" BOOLEAN NOT NULL DEFAULT FALSE;
+-- Daily usage heartbeat (lib/telemetry/heartbeat.ts): when this install last
+-- claimed its "ari_active" ping. NULL means one is due.
+ALTER TABLE "ari_instance" ADD COLUMN IF NOT EXISTS "last_heartbeat_at" TIMESTAMPTZ;
 -- DB-level RLS enforcement (Phase 2): the non-BYPASSRLS app role's password,
 -- AES-encrypted with the key derived from BETTER_AUTH_SECRET (same scheme as
 -- stored API keys), plus the last rotation stamp that guards against two

@@ -1,7 +1,7 @@
 -- ================================================================
 -- ARI Instance Table
 -- ================================================================
--- Single-row table holding a per-install identity used for anonymous
+-- Single-row table holding a per-install identity used for usage
 -- telemetry (POST /tv/connect) and an opt-out toggle.
 --
 -- - id: opaque UUID v4, generated once per install, never changes

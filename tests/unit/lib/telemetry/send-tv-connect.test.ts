@@ -6,7 +6,7 @@
  *  - Returns early if event=ari_started but first_signin_pinged=false
  *  - Optionally fetches the user email from the DB
  *  - POSTs to MODULES_API_BASE/tv/connect with a 5s timeout
- *  - Swallows ALL errors silently
+ *  - Swallows ALL errors silently and reports delivered / skipped / failed
  *
  * We mock fetch globally and mock the dependencies.
  */
@@ -15,12 +15,14 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // ── mock state ─────────────────────────────────────────────────────────────────
 
 let mockGetAriInstance: ReturnType<typeof vi.fn>
+let mockCountPing: ReturnType<typeof vi.fn>
 let mockPoolQuery: ReturnType<typeof vi.fn>
 let mockFetch: ReturnType<typeof vi.fn>
 
 beforeEach(() => {
   vi.resetModules()
   mockGetAriInstance = vi.fn()
+  mockCountPing = vi.fn().mockResolvedValue(undefined)
   mockPoolQuery = vi.fn()
   mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200 })
   vi.stubGlobal('fetch', mockFetch)
@@ -37,6 +39,7 @@ async function loadSendTv(
   mockGetAriInstance.mockResolvedValue(instance)
   vi.doMock('@/lib/telemetry/instance', () => ({
     getAriInstance: mockGetAriInstance,
+    countPingAsHeartbeat: mockCountPing,
   }))
   vi.doMock('@/lib/db/pool', () => ({ pool }))
   return await import('@/lib/telemetry/send-tv-connect')
@@ -158,6 +161,18 @@ describe('sendTvConnect — username fallback from DB', () => {
     expect(body.username).toBe('db@example.com')
   })
 
+  it('reports the earliest-created account, not an arbitrary row', async () => {
+    // Multi-user installs must always report the same user (the owner).
+    // A bare `LIMIT 1` lets Postgres return any row.
+    mockPoolQuery.mockResolvedValue({ rows: [{ email: 'owner@example.com' }] })
+    const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, { query: mockPoolQuery })
+    await sendTvConnect()
+
+    expect(mockPoolQuery).toHaveBeenCalledTimes(1)
+    const sql: string = mockPoolQuery.mock.calls[0][0]
+    expect(sql).toMatch(/FROM "user"\s+ORDER BY "createdAt" ASC, id ASC\s+LIMIT 1/)
+  })
+
   it('uses empty string when user table has no rows', async () => {
     mockPoolQuery.mockResolvedValue({ rows: [] })
     const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, { query: mockPoolQuery })
@@ -213,21 +228,24 @@ describe('sendTvConnect — error handling (never throws)', () => {
   it('does not throw when fetch fails with a network error', async () => {
     mockFetch.mockRejectedValue(new Error('Network error'))
     const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, null)
-    await expect(sendTvConnect()).resolves.toBeUndefined()
+    await expect(sendTvConnect()).resolves.toBe('failed')
   })
 
   it('does not throw when fetch is aborted by timeout', async () => {
     mockFetch.mockRejectedValue(Object.assign(new Error('AbortError'), { name: 'AbortError' }))
     const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, null)
-    await expect(sendTvConnect()).resolves.toBeUndefined()
+    await expect(sendTvConnect()).resolves.toBe('failed')
   })
 
   it('does not throw when getAriInstance throws', async () => {
     mockGetAriInstance.mockRejectedValue(new Error('DB gone'))
-    vi.doMock('@/lib/telemetry/instance', () => ({ getAriInstance: mockGetAriInstance }))
+    vi.doMock('@/lib/telemetry/instance', () => ({
+      getAriInstance: mockGetAriInstance,
+      countPingAsHeartbeat: mockCountPing,
+    }))
     vi.doMock('@/lib/db/pool', () => ({ pool: null }))
     const { sendTvConnect } = await import('@/lib/telemetry/send-tv-connect')
-    await expect(sendTvConnect()).resolves.toBeUndefined()
+    await expect(sendTvConnect()).resolves.toBe('failed')
   })
 
   it('timeout abort callback fires and aborts the request', async () => {
@@ -265,10 +283,75 @@ describe('sendTvConnect — error handling (never throws)', () => {
     // The abort should have been called
     expect(abortSpy).toHaveBeenCalled()
 
-    // The error is swallowed — sendTvConnect resolves without throwing
-    await expect(promise).resolves.toBeUndefined()
+    // The error is swallowed — sendTvConnect reports failure without throwing
+    await expect(promise).resolves.toBe('failed')
 
     vi.useRealTimers()
+  })
+})
+
+// ── result (used by the heartbeat to decide whether to retry) ──────────────────
+
+describe('sendTvConnect — result', () => {
+  it('sends ari_active heartbeats', async () => {
+    const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, null)
+    await expect(sendTvConnect({ event: 'ari_active' })).resolves.toBe('delivered')
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body).event).toBe('ari_active')
+  })
+
+  it('is skipped when there is no instance, telemetry is off, or the install is unused', async () => {
+    let { sendTvConnect } = await loadSendTv(null, null)
+    await expect(sendTvConnect()).resolves.toBe('skipped')
+
+    vi.resetModules()
+    ;({ sendTvConnect } = await loadSendTv(DISABLED_INSTANCE, null))
+    await expect(sendTvConnect({ event: 'ari_active' })).resolves.toBe('skipped')
+
+    vi.resetModules()
+    ;({ sendTvConnect } = await loadSendTv({ ...ENABLED_INSTANCE, firstSigninPinged: false }, null))
+    await expect(sendTvConnect({ event: 'ari_started' })).resolves.toBe('skipped')
+    expect(mockFetch).not.toHaveBeenCalled()
+  })
+
+  it.each([200, 204])('is delivered when ARI-API accepts it (%i)', async (status) => {
+    mockFetch.mockResolvedValue({ ok: true, status })
+    const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, null)
+    await expect(sendTvConnect({ event: 'ari_active' })).resolves.toBe('delivered')
+  })
+
+  it.each([400, 404])(
+    'counts a rejected ping (%i) as delivered, so it is not retried, and says so in the log',
+    async (status) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      mockFetch.mockResolvedValue({ ok: false, status })
+      const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, null)
+      await expect(sendTvConnect({ event: 'ari_active' })).resolves.toBe('delivered')
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining(`rejected the "ari_active" usage ping (HTTP ${status})`),
+      )
+      expect(mockCountPing).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['ari_started', 'first_login'] as const)(
+    'counts an accepted %s ping as that day\'s heartbeat',
+    async (event) => {
+      const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, null)
+      await sendTvConnect({ event, username: 'owner@example.com' })
+      expect(mockCountPing).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('does not stamp for the heartbeat itself, whose claim already did', async () => {
+    const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, null)
+    await sendTvConnect({ event: 'ari_active' })
+    expect(mockCountPing).not.toHaveBeenCalled()
+  })
+
+  it.each([429, 500, 503])('fails when ARI-API answers %i', async (status) => {
+    mockFetch.mockResolvedValue({ ok: false, status })
+    const { sendTvConnect } = await loadSendTv(ENABLED_INSTANCE, null)
+    await expect(sendTvConnect({ event: 'ari_active' })).resolves.toBe('failed')
   })
 })
 
@@ -287,7 +370,10 @@ describe('PLATFORM — process.platform branch coverage', () => {
     mockFetch = vi.fn().mockResolvedValue({ ok: true })
     vi.stubGlobal('fetch', mockFetch)
 
-    vi.doMock('@/lib/telemetry/instance', () => ({ getAriInstance: mockGetAriInstance }))
+    vi.doMock('@/lib/telemetry/instance', () => ({
+      getAriInstance: mockGetAriInstance,
+      countPingAsHeartbeat: mockCountPing,
+    }))
     vi.doMock('@/lib/db/pool', () => ({ pool: null }))
 
     const { sendTvConnect } = await import('@/lib/telemetry/send-tv-connect')
@@ -309,7 +395,10 @@ describe('PLATFORM — process.platform branch coverage', () => {
     mockFetch = vi.fn().mockResolvedValue({ ok: true })
     vi.stubGlobal('fetch', mockFetch)
 
-    vi.doMock('@/lib/telemetry/instance', () => ({ getAriInstance: mockGetAriInstance }))
+    vi.doMock('@/lib/telemetry/instance', () => ({
+      getAriInstance: mockGetAriInstance,
+      countPingAsHeartbeat: mockCountPing,
+    }))
     vi.doMock('@/lib/db/pool', () => ({ pool: null }))
 
     const { sendTvConnect } = await import('@/lib/telemetry/send-tv-connect')

@@ -59,6 +59,10 @@ vi.mock('@/lib/telemetry/instance', () => ({
 vi.mock('@/lib/telemetry/send-tv-connect', () => ({
   sendTvConnect: (...args: unknown[]) => mockSendTvConnect3(...args),
 }))
+const mockRescheduleHeartbeat = vi.fn()
+vi.mock('@/lib/telemetry/heartbeat', () => ({
+  rescheduleHeartbeat: (...args: unknown[]) => mockRescheduleHeartbeat(...args),
+}))
 
 import { auth } from '@/lib/auth'
 
@@ -94,6 +98,8 @@ describe('session.create.after — no-email → lines 216-217 (extra3)', () => {
     await new Promise(resolve => setTimeout(resolve, 30))
     // Lines 216-217 covered: firstSigninPingResolved = true; return
     expect(mockSendTvConnect3).not.toHaveBeenCalled()
+    // The first sign-in is on record, so this process's heartbeat must run.
+    expect(mockRescheduleHeartbeat).toHaveBeenCalledTimes(1)
   })
 })
 

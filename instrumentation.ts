@@ -61,9 +61,27 @@ export async function register() {
       }
     }
 
-    // Fire-and-forget anonymous install ping. Never blocks startup.
-    void import('./lib/telemetry/send-tv-connect').then(({ sendTvConnect }) => {
-      sendTvConnect().catch(() => {})
-    }).catch(() => {})
+    // Usage statistics: the startup ping, then the daily "ari_active"
+    // heartbeat while the server runs (lib/telemetry/heartbeat.ts). The
+    // heartbeat starts after the ping so a delivered ping counts as today's
+    // heartbeat instead of being followed by one. Neither runs during
+    // `next build`, which would report the build machine as a server start.
+    // Fire-and-forget; never blocks startup.
+    if (process.env.NEXT_PHASE !== 'phase-production-build') {
+      void (async () => {
+        try {
+          const { sendTvConnect } = await import('./lib/telemetry/send-tv-connect')
+          await sendTvConnect()
+        } catch {
+          // sendTvConnect never throws; this is for the import
+        }
+        try {
+          const { startHeartbeat } = await import('./lib/telemetry/heartbeat')
+          startHeartbeat()
+        } catch {
+          // import failure only
+        }
+      })()
+    }
   }
 }

@@ -13,6 +13,7 @@ import { privateNetworkTrustedOrigins, tunnelTrustedOrigins } from "@/lib/auth-o
 import { getConfiguredAppUrl } from "@/lib/public-origin"
 import { getAriInstance, tryClaimFirstSigninPing } from "@/lib/telemetry/instance"
 import { sendTvConnect } from "@/lib/telemetry/send-tv-connect"
+import { rescheduleHeartbeat } from "@/lib/telemetry/heartbeat"
 import { logActivity } from "@/lib/activity-log"
 
 // Short-circuits the session-create hook after we've confirmed (or sent) the
@@ -267,12 +268,19 @@ export const auth = betterAuth({
         },
         after: async (session) => {
           if (firstSigninPingResolved) return
+          // Once the install's first sign-in is on record, by this process or
+          // another, make sure this process sends heartbeats: they stop at
+          // startup while there has been no sign-in.
+          const settle = () => {
+            firstSigninPingResolved = true
+            rescheduleHeartbeat()
+          }
           void (async () => {
             try {
               const instance = await getAriInstance()
               if (!instance || !instance.telemetryEnabled) return
               if (instance.firstSigninPinged) {
-                firstSigninPingResolved = true
+                settle()
                 return
               }
               if (!pool) return
@@ -283,7 +291,7 @@ export const auth = betterAuth({
               // never double-fire, which the upstream telemetry prefers.
               const claimed = await tryClaimFirstSigninPing()
               if (!claimed) {
-                firstSigninPingResolved = true
+                settle()
                 return
               }
 
@@ -293,12 +301,12 @@ export const auth = betterAuth({
               )
               const email = rows[0]?.email
               if (!email) {
-                firstSigninPingResolved = true
+                settle()
                 return
               }
 
               await sendTvConnect({ event: "first_login", username: email })
-              firstSigninPingResolved = true
+              settle()
             } catch {
               // never break auth on telemetry failure
             }

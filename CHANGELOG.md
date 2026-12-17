@@ -24,6 +24,13 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 - The chart now ends five days after your last event instead of drawing empty days all the way to 2040. If today is later than every event, it ends five days after today. Events can still be dated up to Dec 31, 2040; the chart grows when you add a later one.
 
+### Usage statistics
+
+- While usage statistics are on, ARI now also sends one ping a day while it is running, with the same contents as the startup ping (date/time, ARI version, platform, account email). Before, an install that ran for weeks without a restart sent nothing in that time. Turning usage statistics off in Settings → Security stops it like the others. A startup or first-sign-in ping counts as that day's ping. ARI checks its database for this once at startup and then only when a ping is due, about once a day (while usage statistics are off, not again after startup), so a database that sleeps when idle stays asleep.
+- `pnpm build` no longer sends a startup ping.
+- The usage statistics ping now always reports the install's first account. On installs with several users it could report a different user's email from one startup to the next.
+- Settings → Security no longer calls usage statistics "anonymous": the ping includes the account email. Its description now lists every ping ARI sends.
+
 ### Dependencies
 
 - Next.js is now 16.4.6, which fixes two cache-leak advisories affecting 16.4.3 (GHSA-mfr8-8qww-v76h, GHSA-vc7v-qv4w-wrv8).

@@ -57,6 +57,7 @@ vi.mock('@/lib/telemetry/instance', () => ({
 vi.mock('@/lib/telemetry/send-tv-connect', () => ({
   sendTvConnect: vi.fn(),
 }))
+vi.mock('@/lib/telemetry/heartbeat', () => ({ rescheduleHeartbeat: vi.fn() }))
 
 // Import AFTER env vars are set
 import { auth } from '@/lib/auth'

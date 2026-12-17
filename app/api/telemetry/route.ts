@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 import { getAuthenticatedUser } from "@/lib/auth-helpers"
 import { requireAdmin } from "@/lib/api-helpers"
 import { getAriInstance, setTelemetryEnabled } from "@/lib/telemetry/instance"
+import { rescheduleHeartbeat } from "@/lib/telemetry/heartbeat"
 import { updateTelemetrySchema, TelemetryResponseSchema } from "@/lib/openapi/app-schemas"
 import { registry } from "@/lib/openapi/registry"
 import { DEFAULT_SECURITY, ErrorResponseSchema } from "@/lib/openapi/common"
@@ -59,6 +60,8 @@ async function handlePUT(request: Request) {
   }
 
   await setTelemetryEnabled(body.enabled)
+  // Off: stop consulting the database. On: send today's heartbeat if due.
+  rescheduleHeartbeat()
   return NextResponse.json({ telemetryEnabled: body.enabled })
 }
 

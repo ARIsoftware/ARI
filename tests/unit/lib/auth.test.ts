@@ -83,6 +83,10 @@ vi.mock('@/lib/telemetry/instance', () => ({
 vi.mock('@/lib/telemetry/send-tv-connect', () => ({
   sendTvConnect: (...args: unknown[]) => mockSendTvConnect(...args),
 }))
+const mockRescheduleHeartbeat = vi.fn()
+vi.mock('@/lib/telemetry/heartbeat', () => ({
+  rescheduleHeartbeat: (...args: unknown[]) => mockRescheduleHeartbeat(...args),
+}))
 
 // ── activity log mock (password-change audit hook) ────────────────────────────
 const mockLogActivity = vi.fn()
@@ -361,11 +365,12 @@ describe('databaseHooks.session.create.after — telemetry ping', () => {
     // Allow the async void IIFE to settle
     await new Promise(resolve => setTimeout(resolve, 20))
 
-    // If firstSigninPingResolved was false → sendTvConnect called and flag set.
-    // If it was already true (unlikely, but possible if tests run in parallel)
-    // → early return, no call. Either is correct behaviour.
-    // We assert no throw occurred (the main guarantee).
-    expect(true).toBe(true)
+    expect(mockSendTvConnect).toHaveBeenCalledWith({
+      event: 'first_login',
+      username: 'ping@example.com',
+    })
+    // Heartbeats wait for the first sign-in, so it starts them.
+    expect(mockRescheduleHeartbeat).toHaveBeenCalledTimes(1)
   })
 
   // ── 2. Claim returns false → set flag and bail (line 205-207) ──────────────
