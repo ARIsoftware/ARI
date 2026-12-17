@@ -4,7 +4,7 @@ What changed in each ARI release. `./ari update` links here when it offers a rel
 
 Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by their commits: https://github.com/ARIsoftware/ARI/tags
 
-## Unreleased
+## 2.2.0
 
 ### Cloudflare
 
@@ -50,7 +50,7 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 ### Dependencies
 
-- Next.js is now 16.4.6, which fixes two cache-leak advisories affecting 16.4.3 (GHSA-mfr8-8qww-v76h, GHSA-vc7v-qv4w-wrv8).
+- Next.js is now 16.4.6, which fixes seven security advisories affecting 16.4.3, all rated medium: cache leaks and cache poisoning with `'use cache'` (GHSA-mfr8-8qww-v76h, GHSA-vc7v-qv4w-wrv8, GHSA-vvgp-ww4w-46vf, GHSA-rhh4-g77r-r9qj), response injection when forwarding fetched responses (GHSA-pc58-hwjq-p385), an SVG check bypass in image optimization (GHSA-7qx7-33qx-rqx2) and HttpOnly cookie exposure on Edge routes (GHSA-f3mh-rxg3-f5g2).
 
 ## 2.1.1
 
