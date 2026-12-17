@@ -1,6 +1,6 @@
 {
   "name": "ari.software",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.28.10",
