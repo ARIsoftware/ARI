@@ -12,13 +12,20 @@
 
 export type DbMode = 'postgres' | 'supabaselocal' | 'supabasecloud'
 
+export function isDbMode(value: unknown): value is DbMode {
+  return value === 'postgres' || value === 'supabaselocal' || value === 'supabasecloud'
+}
+
 export function getDbMode(): DbMode {
-  const explicit = process.env.ARI_DB_MODE
-  if (explicit === 'postgres' || explicit === 'supabaselocal' || explicit === 'supabasecloud') {
-    return explicit
-  }
+  return dbModeOf(process.env)
+}
+
+// The mode the given environment selects (getDbMode reads process.env).
+export function dbModeOf(env: Record<string, string | undefined>): DbMode {
+  const explicit = env.ARI_DB_MODE
+  if (isDbMode(explicit)) return explicit
   // Backward compat for existing installs without ARI_DB_MODE
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
+  const supabaseUrl = env.NEXT_PUBLIC_SUPABASE_URL
   if (!supabaseUrl) return 'postgres'
   if (supabaseUrl.includes('127.0.0.1') || supabaseUrl.includes('localhost')) return 'supabaselocal'
   return 'supabasecloud'

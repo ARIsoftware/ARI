@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server"
-import { writeFile, copyFile, access } from "fs/promises"
+import { writeFile, copyFile } from "fs/promises"
 import path from "path"
 import { requireAdminIfUsersExist } from "@/lib/auth-helpers"
 import { isCloudflare, isVercel } from "@/lib/deployment"
 import { checkRateLimit, getClientIp, isSameOriginRequest } from "@/lib/modules/public-route-security"
 import { welcomeEnvSaveRequestSchema, flattenZodErrors } from "@/lib/validation"
-import { renderEnvFile } from "@/lib/env-file"
+import { buildWelcomeEnvFile, readEnvFile, readEnvFilesBelowLocal } from "@/lib/env-file-server"
 import { SaveEnvSuccessSchema } from "@/lib/openapi/app-schemas"
 import { registry } from "@/lib/openapi/registry"
 import { ErrorResponseSchema } from "@/lib/openapi/common"
@@ -75,21 +75,57 @@ export async function POST(request: NextRequest) {
   }
 
   const { localSupabaseDetected: _, dbMode, ...fields } = parsed.data
-  const content = renderEnvFile(fields, { dbMode })
 
   const projectDir = process.cwd()
   const envPath = path.join(projectDir, ".env.local")
 
+  // An existing file is updated in place, after a backup: its other settings,
+  // its BETTER_AUTH_SECRET and its DATABASE_URL (unless a new one was typed
+  // or the database mode changed) are kept. Only a missing file is written from the template, without a
+  // secret or database URL that ARI already has from elsewhere (e.g. .env).
+  let existing: string | null
+  let hidden: Record<string, string>
   try {
-    await access(envPath)
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-")
-    const backupPath = path.join(projectDir, `.env.local-backup-${timestamp}`)
-    await copyFile(envPath, backupPath)
+    existing = await readEnvFile(envPath)
+    hidden = await readEnvFilesBelowLocal(projectDir)
   } catch {
-    // No existing file to back up
+    return NextResponse.json(
+      { error: "Could not read .env.local, so nothing was changed" },
+      { status: 500 }
+    )
   }
 
-  await writeFile(envPath, content, { encoding: "utf-8", mode: 0o600 })
+  const content = buildWelcomeEnvFile(existing, fields, {
+    dbMode,
+    sources: { hidden, env: process.env },
+  })
+
+  let backupPath: string | null = null
+  if (existing !== null) {
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-")
+    backupPath = path.join(projectDir, `.env.local-backup-${timestamp}`)
+    try {
+      await copyFile(envPath, backupPath)
+    } catch {
+      return NextResponse.json(
+        { error: "Could not back up .env.local, so it was left unchanged" },
+        { status: 500 }
+      )
+    }
+  }
+
+  try {
+    await writeFile(envPath, content, { encoding: "utf-8", mode: 0o600 })
+  } catch {
+    return NextResponse.json(
+      {
+        error: backupPath
+          ? `Could not write .env.local. Your previous file is backed up at ${backupPath}`
+          : "Could not write .env.local",
+      },
+      { status: 500 }
+    )
+  }
 
   return NextResponse.json({ success: true, path: envPath })
 }

@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest'
-import { formatEnvValue, upsertEnvVars, renderEnvFile } from '@/lib/env-file'
+import {
+  keepsDatabaseUrl,
+  welcomeEnvPreview,
+  RUNNING_SECRET_COMMENT,
+  formatEnvValue,
+  upsertEnvVars,
+  renderEnvFile,
+  welcomeEnvUpdates,
+  DEFAULT_POSTGRES_URL,
+} from '@/lib/env-file'
 
 // ─── formatEnvValue ─────────────────────────────────────────────────────────
 
@@ -134,6 +143,17 @@ describe('upsertEnvVars', () => {
   })
 })
 
+describe('upsertEnvVars — export prefix', () => {
+  it('updates an `export KEY=` line in place instead of appending a second one', () => {
+    const result = upsertEnvVars('export DATABASE_URL=old\nOTHER=1\n', { DATABASE_URL: 'new' })
+    expect(result).toBe('export DATABASE_URL=new\nOTHER=1\n')
+  })
+
+  it('removes an `export KEY=` line on null', () => {
+    expect(upsertEnvVars('export A=1\nB=2\n', { A: null })).toBe('B=2\n')
+  })
+})
+
 // ─── renderEnvFile ───────────────────────────────────────────────────────────
 
 describe('renderEnvFile', () => {
@@ -209,16 +229,23 @@ describe('renderEnvFile', () => {
   })
 
   it('trims whitespace from field values', () => {
-    const result = renderEnvFile(
-      { betterAuthSecret: '  mysecret  ' },
-      { dbMode: 'postgres' },
-    )
+    const result = renderEnvFile({ betterAuthSecret: '  mysecret  ' }, { dbMode: 'postgres' })
     expect(result).toContain('BETTER_AUTH_SECRET=mysecret')
   })
 
   it('treats blank string fields as undefined', () => {
     const result = renderEnvFile({ betterAuthSecret: '   ' }, { dbMode: 'postgres' })
     expect(result).toContain('BETTER_AUTH_SECRET=')
+  })
+
+  it('writes no BETTER_AUTH_SECRET line at all when ARI already has one elsewhere', () => {
+    // .env.local wins over .env, so even an empty line would hide that secret.
+    const result = renderEnvFile(
+      { betterAuthSecret: 'generated' },
+      { dbMode: 'postgres', secretKeptElsewhere: true },
+    )
+    expect(result).not.toMatch(/^BETTER_AUTH_SECRET=/m)
+    expect(result).toContain('# BETTER_AUTH_SECRET is already set elsewhere')
   })
 
   it('includes resend API key when provided', () => {
@@ -265,5 +292,175 @@ describe('formatEnvValue — strips line-breaking control bytes', () => {
 
   it('returns empty string when the value is only control bytes', () => {
     expect(formatEnvValue('\n\r\x00')).toBe('')
+  })
+})
+
+// ─── welcomeEnvUpdates ──────────────────────────────────────────────────────
+
+describe('welcomeEnvUpdates', () => {
+  const none = {
+    file: true,
+    betterAuthSecret: false,
+    runningSecret: false,
+    databaseUrl: false,
+    dbMode: 'postgres' as const,
+  }
+  const both = { ...none, betterAuthSecret: true, databaseUrl: true }
+
+  it('never replaces an existing BETTER_AUTH_SECRET', () => {
+    const updates = welcomeEnvUpdates({ betterAuthSecret: 'new' }, { existing: both })
+    expect(updates).not.toHaveProperty('BETTER_AUTH_SECRET')
+  })
+
+  it('sets BETTER_AUTH_SECRET when the file has none', () => {
+    expect(welcomeEnvUpdates({ betterAuthSecret: ' new ' }, { existing: none })).toEqual({
+      BETTER_AUTH_SECRET: 'new',
+    })
+  })
+
+  it('keeps an existing DATABASE_URL in postgres mode when none was typed', () => {
+    const updates = welcomeEnvUpdates({ databaseUrl: '  ' }, { dbMode: 'postgres', existing: both })
+    expect(updates).toEqual({ ARI_DB_MODE: 'postgres' })
+  })
+
+  it('writes the default DATABASE_URL in postgres mode only when the file has none', () => {
+    expect(welcomeEnvUpdates({}, { dbMode: 'postgres', existing: none }).DATABASE_URL).toBe(
+      DEFAULT_POSTGRES_URL,
+    )
+  })
+
+  it('replaces DATABASE_URL with one the user typed', () => {
+    const updates = welcomeEnvUpdates(
+      { databaseUrl: 'postgresql://cloud' },
+      { dbMode: 'supabasecloud', existing: both },
+    )
+    expect(updates.DATABASE_URL).toBe('postgresql://cloud')
+  })
+
+  it('does not write a DATABASE_URL in Supabase modes when none was typed', () => {
+    expect(welcomeEnvUpdates({}, { dbMode: 'supabaselocal', existing: none })).toEqual({
+      ARI_DB_MODE: 'supabaselocal',
+    })
+  })
+
+  it('sets Supabase keys, admin credentials and Resend keys only when given', () => {
+    expect(
+      welcomeEnvUpdates(
+        {
+          supabaseUrl: 'https://x.supabase.co',
+          supabaseAnonKey: 'anon',
+          supabaseSecretKey: 'secret',
+          adminEmail: 'a@b.c',
+          adminPassword: 'pw',
+          resendApiKey: 're_1',
+          resendWebhookSecret: 'wh',
+        },
+        { existing: both },
+      ),
+    ).toEqual({
+      NEXT_PUBLIC_SUPABASE_URL: 'https://x.supabase.co',
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'anon',
+      SUPABASE_SECRET_KEY: 'secret',
+      ARI_FIRST_RUN_ADMIN_EMAIL: 'a@b.c',
+      ARI_FIRST_RUN_ADMIN_PASSWORD: 'pw',
+      RESEND_API_KEY: 're_1',
+      RESEND_WEBHOOK_SECRET: 'wh',
+    })
+  })
+
+  it('replaces a DATABASE_URL set up for another database mode', () => {
+    const cloud = { ...both, dbMode: 'supabasecloud' as const }
+    expect(welcomeEnvUpdates({}, { dbMode: 'postgres', existing: cloud }).DATABASE_URL).toBe(
+      DEFAULT_POSTGRES_URL,
+    )
+    expect(welcomeEnvUpdates({}, { dbMode: 'supabasecloud', existing: both }).DATABASE_URL).toBe('')
+    // Local Supabase takes its URL from .env.supabase.local: the line is left alone.
+    expect(welcomeEnvUpdates({}, { dbMode: 'supabaselocal', existing: both })).toEqual({
+      ARI_DB_MODE: 'supabaselocal',
+    })
+  })
+
+  it('skips admin credentials unless both are given, and the webhook secret without a Resend key', () => {
+    expect(
+      welcomeEnvUpdates(
+        { adminEmail: 'a@b.c', adminPassword: ' ', resendWebhookSecret: 'wh' },
+        { existing: both },
+      ),
+    ).toEqual({})
+  })
+})
+
+// ─── keepsDatabaseUrl ───────────────────────────────────────────────────────
+
+describe('keepsDatabaseUrl', () => {
+  const existing = {
+    file: true,
+    betterAuthSecret: false,
+    runningSecret: false,
+    databaseUrl: true,
+    dbMode: 'postgres' as const,
+  }
+
+  it('keeps an existing URL for the mode it was set up for, or when no mode is given', () => {
+    expect(keepsDatabaseUrl(existing, 'postgres')).toBe(true)
+    expect(keepsDatabaseUrl(existing, undefined)).toBe(true)
+  })
+
+  it('does not keep it after a mode switch, or when there is none', () => {
+    expect(keepsDatabaseUrl(existing, 'supabasecloud')).toBe(false)
+    expect(keepsDatabaseUrl({ ...existing, databaseUrl: false }, 'postgres')).toBe(false)
+    expect(keepsDatabaseUrl(null, 'postgres')).toBe(false)
+  })
+})
+
+// ─── welcomeEnvPreview ──────────────────────────────────────────────────────
+
+describe('welcomeEnvPreview', () => {
+  const base = {
+    file: false,
+    betterAuthSecret: false,
+    runningSecret: false,
+    databaseUrl: false,
+    dbMode: 'postgres' as const,
+  }
+
+  it('shows the whole template when there is no .env.local', () => {
+    const fields = { betterAuthSecret: 'gen' }
+    expect(welcomeEnvPreview(fields, { dbMode: 'postgres', existing: null })).toBe(
+      renderEnvFile(fields, { dbMode: 'postgres' }),
+    )
+  })
+
+  it('shows only the lines Save sets in an existing .env.local', () => {
+    expect(
+      welcomeEnvPreview(
+        { betterAuthSecret: 'gen' },
+        { dbMode: 'postgres', existing: { ...base, file: true, betterAuthSecret: true } },
+      ),
+    ).toBe(`ARI_DB_MODE=postgres\nDATABASE_URL=${DEFAULT_POSTGRES_URL}\n`)
+  })
+
+  it('keeps a database URL from elsewhere only for the same mode', () => {
+    const existing = { ...base, databaseUrl: true, dbMode: 'supabasecloud' as const }
+    expect(welcomeEnvPreview({}, { dbMode: 'supabasecloud', existing })).toContain(
+      'DATABASE_URL is already set elsewhere',
+    )
+    expect(welcomeEnvPreview({}, { dbMode: 'postgres', existing })).toContain(
+      `DATABASE_URL=${DEFAULT_POSTGRES_URL}`,
+    )
+  })
+
+  it('shows a comment for a secret only the running server has, never a value', () => {
+    const existing = { ...base, runningSecret: true }
+    const fresh = welcomeEnvPreview({ betterAuthSecret: 'gen' }, { dbMode: 'postgres', existing })
+    expect(fresh).toContain(RUNNING_SECRET_COMMENT)
+    expect(fresh).not.toMatch(/^BETTER_AUTH_SECRET=/m)
+
+    const merged = welcomeEnvPreview(
+      { betterAuthSecret: 'gen' },
+      { dbMode: 'postgres', existing: { ...existing, file: true } },
+    )
+    expect(merged.startsWith(`${RUNNING_SECRET_COMMENT}\n`)).toBe(true)
+    expect(merged).not.toContain('gen')
   })
 })

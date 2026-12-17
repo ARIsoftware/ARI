@@ -31,15 +31,16 @@ export function upsertEnvVars(
 
   const result: string[] = []
   for (const line of lines) {
-    const match = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=/)
-    if (match && Object.prototype.hasOwnProperty.call(updates, match[1])) {
-      const key = match[1]
+    // dotenv also accepts an `export ` prefix; such a line is updated in place.
+    const match = line.match(/^\s*(export\s+)?([A-Z_][A-Z0-9_]*)\s*=/)
+    if (match && Object.prototype.hasOwnProperty.call(updates, match[2])) {
+      const key = match[2]
       seen.add(key)
       const nextValue = updates[key]
       if (nextValue === null) {
         continue
       }
-      result.push(`${key}=${formatEnvValue(nextValue)}`)
+      result.push(`${match[1] ? "export " : ""}${key}=${formatEnvValue(nextValue)}`)
       continue
     }
     result.push(line)
@@ -66,6 +67,109 @@ export function upsertEnvVars(
   return output
 }
 
+// What the /welcome Save step must not overwrite, as computed server-side by
+// existingEnvOf() in lib/env-file-server.ts (booleans only, never values).
+export interface ExistingEnv {
+  // .env.local exists: Save updates it in place instead of writing a new file.
+  file: boolean
+  // An env file (.env.local, or one it takes precedence over, like .env)
+  // holds a non-empty BETTER_AUTH_SECRET. It is never replaced.
+  betterAuthSecret: boolean
+  // No env file holds a secret, but the running server has one (set in the
+  // shell, or removed from its file since ARI started). Save writes that
+  // secret into .env.local, so ARI still has it after a restart.
+  runningSecret: boolean
+  // An env file (.env.local, or one it takes precedence over, like .env)
+  // holds a non-empty DATABASE_URL. See keepsDatabaseUrl().
+  databaseUrl: boolean
+  // The database mode those env files are set up for.
+  dbMode: DbMode
+}
+
+export const DEFAULT_POSTGRES_URL = "postgresql://localhost:5432/ari"
+
+const DATABASE_URL_KEPT_COMMENT =
+  "# DATABASE_URL is already set elsewhere (e.g. .env) and is kept there."
+
+// Shown instead of the secret ARI is running with: the browser never gets it.
+export const RUNNING_SECRET_COMMENT =
+  "# BETTER_AUTH_SECRET: Save writes the secret ARI is running with (not shown here)."
+
+// Whether Save keeps ARI's existing DATABASE_URL: only one the user did not
+// replace, and only for the database mode it was set up for. After a switch
+// it would point at the wrong database, so Local PostgreSQL gets the default
+// local URL and Supabase Cloud needs one typed in (local Supabase takes its
+// URL from .env.supabase.local either way).
+export function keepsDatabaseUrl(
+  existing: ExistingEnv | null | undefined,
+  dbMode: DbMode | undefined,
+): boolean {
+  return !!existing?.databaseUrl && (dbMode === undefined || existing.dbMode === dbMode)
+}
+
+// The keys /welcome sets in an .env.local that already exists, for
+// upsertEnvVars; every other line of the file is kept. An existing
+// BETTER_AUTH_SECRET is never replaced: it keys the encryption of stored API
+// keys (lib/crypto.ts), so a new one would make them unreadable. An existing
+// DATABASE_URL is replaced only by one the user typed in or by a switch of
+// database mode (keepsDatabaseUrl) — postgres mode has no input for it, and
+// the installer may have written a working URL with a password.
+export function welcomeEnvUpdates(
+  fields: WelcomeEnvFields,
+  options: { dbMode?: DbMode; existing: ExistingEnv },
+): Record<string, string> {
+  const { dbMode, existing } = options
+  const updates: Record<string, string> = {}
+  const set = (key: string, value: string | undefined): void => {
+    const trimmed = value?.trim()
+    if (trimmed) updates[key] = trimmed
+  }
+
+  if (dbMode) updates.ARI_DB_MODE = dbMode
+  if (!existing.betterAuthSecret) set("BETTER_AUTH_SECRET", fields.betterAuthSecret)
+  set("DATABASE_URL", fields.databaseUrl)
+  if (!updates.DATABASE_URL && !keepsDatabaseUrl(existing, dbMode)) {
+    if (dbMode === "postgres") updates.DATABASE_URL = DEFAULT_POSTGRES_URL
+    // A URL for another mode must not stay behind; the wizard asks for one.
+    else if (dbMode === "supabasecloud" && existing.databaseUrl) updates.DATABASE_URL = ""
+  }
+  set("NEXT_PUBLIC_SUPABASE_URL", fields.supabaseUrl)
+  set("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", fields.supabaseAnonKey)
+  set("SUPABASE_SECRET_KEY", fields.supabaseSecretKey)
+  if (fields.adminEmail?.trim() && fields.adminPassword?.trim()) {
+    set("ARI_FIRST_RUN_ADMIN_EMAIL", fields.adminEmail)
+    set("ARI_FIRST_RUN_ADMIN_PASSWORD", fields.adminPassword)
+  }
+  if (fields.resendApiKey?.trim()) {
+    set("RESEND_API_KEY", fields.resendApiKey)
+    set("RESEND_WEBHOOK_SECRET", fields.resendWebhookSecret)
+  }
+  return updates
+}
+
+// What /welcome shows before Save: the whole new file, or the lines Save sets
+// in an existing one. Mirrors buildWelcomeEnvFile() in lib/env-file-server.ts,
+// except that a secret only the running server has is shown as a comment.
+export function welcomeEnvPreview(
+  fields: WelcomeEnvFields,
+  options: { dbMode?: DbMode; existing: ExistingEnv | null },
+): string {
+  const { dbMode, existing } = options
+  const hideSecret = !!existing?.runningSecret
+  if (existing?.file) {
+    // Leaves the wizard's generated secret out, as Save will.
+    const shown = hideSecret ? { ...existing, betterAuthSecret: true } : existing
+    const lines = upsertEnvVars("", welcomeEnvUpdates(fields, { dbMode, existing: shown }))
+    return hideSecret ? `${RUNNING_SECRET_COMMENT}\n${lines}` : lines
+  }
+  return renderEnvFile(fields, {
+    dbMode,
+    secretKeptElsewhere: !!existing?.betterAuthSecret,
+    runningSecretHidden: hideSecret,
+    databaseUrlKeptElsewhere: keepsDatabaseUrl(existing, dbMode),
+  })
+}
+
 export interface WelcomeEnvFields {
   betterAuthSecret?: string
   databaseUrl?: string
@@ -83,9 +187,21 @@ export interface WelcomeEnvFields {
 // - postgres:       DATABASE_URL only, no Supabase vars
 // - supabaselocal:  Points to .env.supabase.local (auto-generated by CLI)
 // - supabasecloud:  Full Supabase vars from user input
+//
+// `secretKeptElsewhere` / `databaseUrlKeptElsewhere`: ARI already has that
+// value from another env file (e.g. .env), or the environment for the secret.
+// The new file then has no line for it at all: .env.local takes precedence,
+// so even an empty value would hide the existing one. A DATABASE_URL the user
+// typed is still written. `runningSecretHidden` (preview only): the secret
+// line is RUNNING_SECRET_COMMENT instead of a value.
 export function renderEnvFile(
   fields: WelcomeEnvFields,
-  options: { dbMode?: DbMode } = {},
+  options: {
+    dbMode?: DbMode
+    secretKeptElsewhere?: boolean
+    runningSecretHidden?: boolean
+    databaseUrlKeptElsewhere?: boolean
+  } = {},
 ): string {
   const lines: string[] = []
   const write = (key: string, value: string | undefined): void => {
@@ -116,7 +232,13 @@ export function renderEnvFile(
   lines.push("")
 
   lines.push("# Better Auth Configuration (Required)")
-  write("BETTER_AUTH_SECRET", trimmed(fields.betterAuthSecret) ?? "")
+  if (options.secretKeptElsewhere) {
+    lines.push("# BETTER_AUTH_SECRET is already set elsewhere (e.g. .env) and is kept there.")
+  } else if (options.runningSecretHidden) {
+    lines.push(RUNNING_SECRET_COMMENT)
+  } else {
+    write("BETTER_AUTH_SECRET", trimmed(fields.betterAuthSecret) ?? "")
+  }
   lines.push("BETTER_AUTH_URL=http://localhost:3000")
   lines.push("")
 
@@ -125,7 +247,11 @@ export function renderEnvFile(
   if (dbMode === 'postgres') {
     // PostgreSQL mode — DATABASE_URL only, no Supabase vars
     lines.push("# Database")
-    write("DATABASE_URL", dbUrl ?? "postgresql://localhost:5432/ari")
+    if (dbUrl || !options.databaseUrlKeptElsewhere) {
+      write("DATABASE_URL", dbUrl ?? DEFAULT_POSTGRES_URL)
+    } else {
+      lines.push(DATABASE_URL_KEPT_COMMENT)
+    }
     lines.push("DATABASE_POOL_MAX=")
     lines.push("")
   } else if (dbMode === 'supabaselocal' && !dbUrl) {
@@ -143,7 +269,11 @@ export function renderEnvFile(
   } else {
     // supabasecloud (or fallback) — full Supabase vars from user input
     lines.push("## PRODUCTION SUPABASE")
-    write("DATABASE_URL", dbUrl ?? "")
+    if (dbUrl || !options.databaseUrlKeptElsewhere) {
+      write("DATABASE_URL", dbUrl ?? "")
+    } else {
+      lines.push(DATABASE_URL_KEPT_COMMENT)
+    }
     lines.push("DATABASE_POOL_MAX=")
     write("NEXT_PUBLIC_SUPABASE_URL", trimmed(fields.supabaseUrl) ?? "")
     write(

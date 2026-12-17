@@ -130,6 +130,17 @@ export const SetupStatusSchema = z.object({
   // local installs (present even post-setup for the Save step's real path).
   missing: z.array(z.string()).optional(),
   projectDir: z.string().optional(),
+  // Local installs: whether .env.local exists and which values the Save step
+  // will keep. Same audience as `missing`.
+  existingEnv: z
+    .object({
+      file: z.boolean(),
+      betterAuthSecret: z.boolean(),
+      runningSecret: z.boolean(),
+      databaseUrl: z.boolean(),
+      dbMode: z.enum(['postgres', 'supabaselocal', 'supabasecloud']),
+    })
+    .optional(),
 }).openapi('SetupStatus')
 
 export const VercelConfigureSuccessSchema = z.object({

@@ -30,7 +30,8 @@ import { StepIndicator } from './components/step-indicator'
 import { CloudflareDeployStep, CLOUDFLARE_CONFIGURING_KEY } from './components/cloudflare-deploy-step'
 import { readApiResultOrThrow } from '@/lib/setup/api-result'
 import { CodeBlock } from './components/code-block'
-import { renderEnvFile } from '@/lib/env-file'
+import { keepsDatabaseUrl, welcomeEnvPreview, type ExistingEnv } from '@/lib/env-file'
+import { isDbMode } from '@/lib/db/mode'
 import {
   welcomeEmailSchema,
   adminPasswordSchema,
@@ -115,6 +116,11 @@ export default function WelcomePage() {
   // Where the Cloudflare step starts after a reload: mid-restart, or already done.
   const [cloudflareInitialStatus, setCloudflareInitialStatus] = useState<'idle' | 'waiting' | 'complete'>('idle')
   const [missingConfig, setMissingConfig] = useState<string[]>([])
+  // From /api/setup/status on local installs: whether .env.local exists (Save
+  // then updates it in place, keeping its DATABASE_URL unless a new one is
+  // typed or the database mode changes) and whether ARI already has a
+  // BETTER_AUTH_SECRET (never replaced).
+  const [existingEnv, setExistingEnv] = useState<ExistingEnv | null>(null)
 
   // Vercel deploy flow state
   const [vercelToken, setVercelToken] = useState('')
@@ -416,6 +422,17 @@ export default function WelcomePage() {
         setDeploymentTarget(data.deploymentTarget)
       }
       if (Array.isArray(data.missing)) setMissingConfig(data.missing)
+      if (data.existingEnv && typeof data.existingEnv === 'object') {
+        setExistingEnv({
+          file: data.existingEnv.file === true,
+          betterAuthSecret: data.existingEnv.betterAuthSecret === true,
+          runningSecret: data.existingEnv.runningSecret === true,
+          // Without a known mode, an existing URL can't be matched to the
+          // chosen one, so it is not counted on.
+          databaseUrl: data.existingEnv.databaseUrl === true && isDbMode(data.existingEnv.dbMode),
+          dbMode: isDbMode(data.existingEnv.dbMode) ? data.existingEnv.dbMode : 'postgres',
+        })
+      }
 
       // Use ARI_DB_MODE from server (auto-detected for legacy installs)
       if (data.dbMode) {
@@ -473,7 +490,14 @@ export default function WelcomePage() {
     [formData],
   )
 
-  const envFileContent = useMemo(() => renderEnvFile(envFields, { dbMode }), [envFields, dbMode])
+  // A new file is previewed whole; an existing one only by the lines Save
+  // adds or changes in it.
+  const envFileContent = useMemo(
+    () => welcomeEnvPreview(envFields, { dbMode, existing: existingEnv }),
+    [envFields, dbMode, existingEnv],
+  )
+  const keepsSecret = !!existingEnv?.betterAuthSecret || !!existingEnv?.runningSecret
+  const keepsDbUrl = keepsDatabaseUrl(existingEnv, dbMode)
 
   const [projectDir, setProjectDir] = useState<string | null>(null)
   const [envSaveStatus, setEnvSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
@@ -613,7 +637,8 @@ export default function WelcomePage() {
     if (idx < stepOrder.length - 1) setCurrentTab(stepOrder[idx + 1])
   }
 
-  const isDatabaseConfigured = dbMode !== 'supabasecloud' || !!formData.databaseUrl
+  const isDatabaseConfigured =
+    dbMode !== 'supabasecloud' || !!formData.databaseUrl || keepsDbUrl
   const isSupabaseApiConfigured =
     dbMode !== 'supabasecloud' || (!!formData.supabaseUrl && !!formData.supabaseSecretKey)
   const isSupabaseComplete =
@@ -1882,6 +1907,19 @@ export default function WelcomePage() {
                     </h3>
                   </div>
 
+                  {keepsSecret ? (
+                    <Alert className="bg-blue-50 border-blue-200">
+                      <Shield className="w-4 h-4 text-blue-600" />
+                      <AlertTitle className="text-blue-800">Keeping your existing secret</AlertTitle>
+                      <AlertDescription className="text-blue-700">
+                        ARI already has one. It is never replaced: it also encrypts the API keys
+                        ARI stores, which a new secret would make unreadable.
+                        {existingEnv?.runningSecret &&
+                          ' No env file holds it, so Save writes it into .env.local to keep it after a restart.'}
+                      </AlertDescription>
+                    </Alert>
+                  ) : (
+                  <>
                   <Alert className="bg-blue-50 border-blue-200">
                     <Shield className="w-4 h-4 text-blue-600" />
                     <AlertTitle className="text-blue-800">Auto-generated for you</AlertTitle>
@@ -1941,6 +1979,8 @@ export default function WelcomePage() {
                       </div>
                     </div>
                   </div>
+                  </>
+                  )}
 
                   {/* Backup Warning */}
                   <Alert variant="destructive" className="bg-red-50 border-red-200">
@@ -2790,11 +2830,14 @@ export default function WelcomePage() {
                 >
                   <h2 className="text-2xl font-semibold text-zinc-900">Save</h2>
                   <p className="mt-3 text-base text-black" style={{ lineHeight: '1.7' }}>
-                    Your environment configuration is ready. Review the contents below, then save it
-                    to{' '}
+                    {existingEnv?.file
+                      ? 'Your environment configuration is ready. Saving updates your existing '
+                      : 'Your environment configuration is ready. Review the contents below, then save it to '}
                     <code className="bg-zinc-100 px-1.5 py-0.5 rounded text-sm font-mono">
                       {projectDir ? `${projectDir}/.env.local` : '~/ARI/.env.local'}
                     </code>
+                    {existingEnv?.file &&
+                      ' after saving a backup of it. Only the lines below are added or changed; everything else in the file stays as it is.'}
                   </p>
                 </div>
 
@@ -2814,12 +2857,16 @@ export default function WelcomePage() {
                         <span className={!isDatabaseConfigured ? 'text-red-600' : 'text-gray-900'}>
                           Database:{' '}
                           {dbMode === 'postgres'
-                            ? 'Local PostgreSQL'
+                            ? keepsDbUrl
+                              ? 'Local PostgreSQL (keeping your existing connection)'
+                              : 'Local PostgreSQL'
                             : dbMode === 'supabaselocal'
                               ? 'Local Supabase'
                               : formData.databaseUrl
                                 ? 'Configured'
-                                : 'Required - please complete'}
+                                : keepsDbUrl
+                                  ? 'Keeping your existing connection'
+                                  : 'Required - please complete'}
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
@@ -2831,7 +2878,12 @@ export default function WelcomePage() {
                         <span
                           className={!formData.betterAuthSecret ? 'text-red-600' : 'text-gray-900'}
                         >
-                          Auth Secret: {formData.betterAuthSecret ? 'Generated' : 'Required'}
+                          Auth Secret:{' '}
+                          {keepsSecret
+                            ? 'Keeping your existing secret'
+                            : formData.betterAuthSecret
+                              ? 'Generated'
+                              : 'Required'}
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
@@ -2898,9 +2950,21 @@ export default function WelcomePage() {
                       <AlertCircle className="w-4 h-4 text-red-600" />
                       <AlertTitle className="text-red-800">Could not save file</AlertTitle>
                       <AlertDescription className="text-red-700">
-                        {envSaveError}. Copy the contents above and manually create{' '}
-                        <code className="bg-red-100 px-1 rounded text-xs">.env.local</code> in your
-                        project directory.
+                        {existingEnv?.file ? (
+                          <>
+                            {envSaveError}. To apply these settings by hand, add the lines above to
+                            your existing{' '}
+                            <code className="bg-red-100 px-1 rounded text-xs">.env.local</code>,
+                            replacing any line with the same name. Don&apos;t replace the whole
+                            file: it also holds settings not shown here.
+                          </>
+                        ) : (
+                          <>
+                            {envSaveError}. Copy the contents above and manually create{' '}
+                            <code className="bg-red-100 px-1 rounded text-xs">.env.local</code> in
+                            your project directory.
+                          </>
+                        )}
                       </AlertDescription>
                     </Alert>
                   )}

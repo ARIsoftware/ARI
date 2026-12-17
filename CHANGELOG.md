@@ -20,6 +20,15 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 - When sign-in fails because ARI's database is missing columns it needs, the sign-in page now says ARI needs a restart instead of "Could not connect to database". This can happen when an update is installed while ARI is running: the new version expects database changes that ARI only applies when it starts, and until then every sign-in fails. If the message persists after a restart, the server log names the missing columns. A database that really can't be reached still shows "Could not connect to database".
 
+### Setup
+
+- Saving in `/welcome` now updates an existing `.env.local` in place, after a backup, instead of replacing it. Its other settings are kept, and so are its `BETTER_AUTH_SECRET` and `DATABASE_URL` (unless you type a new one). Before, saving replaced the file: a working database URL written by the installer, with its password, was lost, and a new secret made the API keys ARI stores unreadable.
+- `/welcome` also keeps a `BETTER_AUTH_SECRET` or `DATABASE_URL` that comes from another file such as `.env`, instead of writing a new one (or the default local database URL) into `.env.local`, where it would take that one's place.
+- An existing `DATABASE_URL` is kept only while the database mode stays the same. Switching to Local PostgreSQL writes the default local URL; switching to Supabase Cloud needs the new URL typed in.
+- If ARI is running with a `BETTER_AUTH_SECRET` that no env file holds (set in the shell, or removed from `.env.local` since ARI started), saving writes that secret into `.env.local` instead of a new one, so the API keys ARI stores stay readable after a restart.
+- An unreadable `.env` or `.env.development` no longer blocks saving; like Next.js, `/welcome` skips it.
+- If saving fails, `/welcome` now says why (the file could not be read, backed up or written) and no longer tells you to replace an existing `.env.local` with the lines shown, which would have lost the settings not shown.
+
 ### Timeline
 
 - The chart now ends five days after your last event instead of drawing empty days all the way to 2040. If today is later than every event, it ends five days after today. Events can still be dated up to Dec 31, 2040; the chart grows when you add a later one.

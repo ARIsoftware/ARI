@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
+import path from 'path'
 import { getDeploymentTarget } from '@/lib/deployment'
 import { ENV_REGISTRY, getMissingRequiredConfig, isSetupComplete } from '@/lib/env-registry'
 import { getDbMode } from '@/lib/db/mode'
+import { existingEnvOf, readEnvFile, readEnvFilesBelowLocal } from '@/lib/env-file-server'
 import { checkUsersExistInDb, getAuthenticatedUser } from '@/lib/auth-helpers'
 import { checkRateLimit, getClientIp } from '@/lib/modules/public-route-security'
 import { withApiLogging } from '@/lib/api-logging'
@@ -108,6 +110,22 @@ async function handleGET(request: NextRequest) {
   const fullyUnconfigured = !setupComplete && missingVars.length >= requiredCount
   const canSeeProjectDir = isAdminCaller || usersState === 'no-users' || fullyUnconfigured
 
+  // Whether .env.local exists and which values the Save step keeps
+  // (booleans only, never the values), so the wizard can preview a merge
+  // instead of a new file. Same audience as `missing`.
+  let existingEnv: ReturnType<typeof existingEnvOf> | null = null
+  if (deploymentTarget === 'local' && canSeeMissing) {
+    try {
+      const projectDir = process.cwd()
+      const text = await readEnvFile(path.join(projectDir, '.env.local'))
+      const hidden = await readEnvFilesBelowLocal(projectDir)
+      existingEnv = existingEnvOf(text, { hidden, env: process.env })
+    } catch {
+      // .env.local can't be read: leave existingEnv out. Save reads it
+      // again and refuses to write when it still can't.
+    }
+  }
+
   // dbMode is always included (it's not sensitive, and the wizard needs it to
   // pick the right step order even for a signed-in admin revisiting /welcome).
   // projectDir is included whenever the caller may see detail — a configured
@@ -118,6 +136,7 @@ async function handleGET(request: NextRequest) {
     deploymentTarget,
     dbMode: getDbMode(),
     ...(!setupComplete && canSeeMissing ? { missing: missingVars } : {}),
+    ...(existingEnv ? { existingEnv } : {}),
     // Filesystem paths are only meaningful (and only safe to reveal) on
     // local installs, where the wizard shows where .env.local will land.
     ...(deploymentTarget === 'local' && canSeeProjectDir ? { projectDir: process.cwd() } : {}),
