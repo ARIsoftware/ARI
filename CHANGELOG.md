@@ -4,6 +4,16 @@ What changed in each ARI release. `./ari update` links here when it offers a rel
 
 Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by their commits: https://github.com/ARIsoftware/ARI/tags
 
+## 2.2.1
+
+### Dependencies
+
+- Security updates for packages installed along with ARI's own, which clear every open `pnpm audit` and Dependabot alert. Most of them only run while testing, linting or installing, and none of them handles anything a visitor sends to ARI.
+  - vite 8.4.2 (was 8.3.5) fixes remote code execution through a Vite dev server reachable from the network (GHSA-p4f5-76q4-ffq7, critical). ARI's server is Next.js; Vite runs the unit tests.
+  - cross-spawn 7.1.2 (was 7.0.6) fixes command and argument injection on Windows (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f).
+  - minimatch 11.0.13 (was 11.0.3) fixes slow compilation of long patterns, memory growth from its pattern cache and an `escape()` mismatch (GHSA-cf2h-pxjq-68xw, GHSA-hqmv-qgp3-jx75, GHSA-c859-jr93-m5j4).
+  - semver 6.3.2 and 7.8.6 (were 6.3.1 and 7.8.5) fix slow parsing of crafted version ranges (GHSA-rfgr-cjwv-66j6).
+
 ## 2.2.0
 
 ### Cloudflare
