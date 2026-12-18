@@ -29,6 +29,10 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 - On PostgreSQL 15 and later, the `ari` login is explicitly not a superuser, so one created as a superuser on PostgreSQL 14 stops being one once the server is upgraded.
 - On Windows, the `postgres` password the installer gives a new PostgreSQL is shown as soon as PostgreSQL is installed. Before, it was shown only once the database step had succeeded, and was lost for good when that step failed.
 - `.env.local` and its backup are readable only by you after the installer updates them.
+- On macOS, the installer no longer reuses an `ari` database that already holds data, such as another ARI install's. It leaves that database as it is, sets the new install up in `ari_2` (or the next free name) and says so. An empty `ari` is still used. Before, it ran its setup over the existing database and pointed the new install at it.
+- The database setup question asks again when the answer isn't 1, 2, 3 or Enter. Before, any other answer, such as a stray "n", chose local PostgreSQL.
+- The closing checks no longer report the dependencies as installed when `pnpm install` failed and left a partial `node_modules` folder behind, and they name the database the install actually uses.
+- When `pnpm install` fails, the installer mentions that security software such as Bitdefender Safe Files can block it from writing to the install folder.
 
 ### Dependencies
 

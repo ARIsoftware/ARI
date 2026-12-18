@@ -56,6 +56,12 @@ type Installer = {
     databaseInUse: boolean
   }) => string
   readEnvValue: (text: string, key: string) => string | null
+  parseDatabaseChoice: (answer: string) => string | null
+  chooseDatabaseMode: (opts?: { ask?: (prompt: string) => Promise<string> }) => Promise<string>
+  pickMacDatabase: (
+    objectCount: (name: string) => number | null,
+  ) => { name: string; action: 'create' | 'use' } | null
+  dependenciesCheck: (result: CloneResult | null) => { name: string; ok: boolean; detail: string }
   scramVerifier: (password: string, salt?: Buffer, iterations?: number) => string
   upsertEnvVars: (source: string, updates: Record<string, string | null>) => string
   writeInstallerEnvFile: (
@@ -670,6 +676,118 @@ describe("ARI's own database login", () => {
     expect(installer.scramVerifier('pencil-pencil')).not.toBe(
       installer.scramVerifier('pencil-pencil'),
     )
+  })
+})
+
+describe('the database setup question', () => {
+  it.each([
+    ['', 'postgres'],
+    ['1', 'postgres'],
+    [' 1 ', 'postgres'],
+    ['2', 'supabaselocal'],
+    ['3', 'supabasecloud'],
+  ])('reads %j as %s', (answer, mode) => {
+    expect(installer.parseDatabaseChoice(answer)).toBe(mode)
+  })
+
+  it.each([['n'], ['y'], ['4'], ['0'], ['13'], ['postgres'], ['1 2']])(
+    'does not take %j as any choice',
+    (answer) => {
+      expect(installer.parseDatabaseChoice(answer)).toBeNull()
+    },
+  )
+
+  describe('asked', () => {
+    let printed: string[]
+    beforeEach(() => {
+      printed = []
+      vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+        printed.push(args.map(String).join(' '))
+      })
+    })
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    const answering = (...answers: string[]) => vi.fn(async () => answers.shift() ?? '')
+
+    it('asks again after an answer that is not a choice, instead of taking the default', async () => {
+      const ask = answering('n', 'x', '3')
+
+      expect(await installer.chooseDatabaseMode({ ask })).toBe('supabasecloud')
+      expect(ask).toHaveBeenCalledTimes(3)
+      expect(printed.join('\n')).toContain('Please enter 1, 2 or 3')
+    })
+
+    it('takes Enter as local PostgreSQL, asking once', async () => {
+      const ask = answering('')
+
+      expect(await installer.chooseDatabaseMode({ ask })).toBe('postgres')
+      expect(ask).toHaveBeenCalledTimes(1)
+    })
+  })
+})
+
+describe('the macOS database an install gets', () => {
+  // name -> what is in it; a name that is missing has no database.
+  const on = (databases: Record<string, number>) => (name: string) => databases[name] ?? null
+
+  it('creates "ari" when there is none', () => {
+    expect(installer.pickMacDatabase(on({}))).toEqual({ name: 'ari', action: 'create' })
+  })
+
+  it('uses an empty "ari"', () => {
+    expect(installer.pickMacDatabase(on({ ari: 0 }))).toEqual({ name: 'ari', action: 'use' })
+  })
+
+  it('leaves an "ari" with anything in it alone and creates "ari_2"', () => {
+    expect(installer.pickMacDatabase(on({ ari: 1 }))).toEqual({ name: 'ari_2', action: 'create' })
+  })
+
+  it('takes the first name that is new or empty', () => {
+    expect(installer.pickMacDatabase(on({ ari: 40, ari_2: 12 }))).toEqual({
+      name: 'ari_3',
+      action: 'create',
+    })
+    expect(installer.pickMacDatabase(on({ ari: 40, ari_2: 0, ari_3: 5 }))).toEqual({
+      name: 'ari_2',
+      action: 'use',
+    })
+  })
+
+  it('counts a database that could not be looked into as taken', () => {
+    expect(installer.pickMacDatabase(on({ ari: Infinity }))).toEqual({
+      name: 'ari_2',
+      action: 'create',
+    })
+    expect(installer.pickMacDatabase(on({ ari: NaN }))).toEqual({
+      name: 'ari_2',
+      action: 'create',
+    })
+  })
+
+  it('gives up when every name holds data', () => {
+    expect(installer.pickMacDatabase(() => 3)).toBeNull()
+  })
+})
+
+describe('the Dependencies check at the end', () => {
+  it('passes only when pnpm install succeeded', () => {
+    expect(
+      installer.dependenciesCheck({ cloned: true, dir: '/home/you/ARI', depsInstalled: true }),
+    ).toEqual({ name: 'Dependencies', ok: true, detail: 'installed' })
+  })
+
+  it.each([
+    ['pnpm install failed', { cloned: true, dir: '/home/you/ARI', depsInstalled: false }],
+    ['nothing was downloaded', { cloned: false, dir: null }],
+    ['there is no result', null],
+  ])('fails when %s, whatever is in node_modules', (_name, result) => {
+    expect(installer.dependenciesCheck(result)).toEqual({
+      name: 'Dependencies',
+      ok: false,
+      detail: 'not installed',
+    })
   })
 })
 

@@ -1616,6 +1616,10 @@ async function installDependencies(targetDir) {
     console.log(`  ${dim('You can try running this manually:')}`);
     const cdFlag = PLATFORM === 'win32' ? 'cd /d' : 'cd';
     console.log(`  ${DIM_BLUE}${cdFlag} "${targetDir}" && pnpm install${RESET}`);
+    console.log('');
+    console.log(`  ${dim('If the error above says EPERM or "operation not permitted", security software')}`);
+    console.log(`  ${dim('(e.g. Bitdefender Safe Files, Windows Controlled folder access) may be blocking')}`);
+    console.log(`  ${dim('this folder: allow pnpm in it, or install ARI into another folder.')}`);
     return { cloned: true, dir: targetDir, depsInstalled: false };
   }
 }
@@ -1914,7 +1918,18 @@ function writeInstallerEnvFile(targetDir, { dbMode, dbUrl = null }) {
   fs.writeFileSync(envLocalPath, content, { mode: 0o600 });
 }
 
-async function chooseDatabaseMode() {
+// The answer to "Which database setup would you like?": Enter or 1 is local
+// PostgreSQL, 2 local Supabase, 3 Supabase Cloud. Null for anything else,
+// which is asked again rather than taken as the default.
+function parseDatabaseChoice(answer) {
+  const choice = String(answer).trim();
+  if (choice === '' || choice === '1') return 'postgres';
+  if (choice === '2') return 'supabaselocal';
+  if (choice === '3') return 'supabasecloud';
+  return null;
+}
+
+async function chooseDatabaseMode({ ask = askQuestion } = {}) {
   console.log('');
   hr();
   console.log(`  ${blue('Database Setup')}`);
@@ -1935,11 +1950,11 @@ async function chooseDatabaseMode() {
   console.log(`       ${dim('Connect to a Supabase.com project. Configure on first launch.')}`);
   console.log('');
 
-  const answer = await askQuestion(`  ${dim('Enter choice [1/2/3]:')} `);
-  const choice = answer.trim();
-  if (choice === '2') return 'supabaselocal';
-  if (choice === '3') return 'supabasecloud';
-  return 'postgres';
+  for (;;) {
+    const mode = parseDatabaseChoice(await ask(`  ${dim('Enter choice [1/2/3]:')} `));
+    if (mode) return mode;
+    console.log(`  ${SYM_WARN} ${yellow('Please enter 1, 2 or 3, or press Enter for 1.')}`);
+  }
 }
 
 // ── ARI's own database login (Linux and Windows) ─────────────────────────────
@@ -2087,14 +2102,17 @@ async function canConnect(targetDir, databaseUrl) {
   }
 }
 
-// Runs SQL as the postgres superuser: peer auth through sudo on Linux, its
-// password over TCP on Windows. The SQL goes in on stdin, so nothing in it
-// shows up in process listings. Returns psql's output; throws with its error.
+// Runs SQL as a PostgreSQL superuser: the user's own account on macOS
+// ({ self: true }: Homebrew's PostgreSQL makes it one), postgres through sudo
+// (peer auth) on Linux, postgres with its password over TCP on Windows. The
+// SQL goes in on stdin, so nothing in it shows up in process listings.
+// Returns psql's output; throws with its error.
 function adminSql(admin, sql, database = 'postgres') {
   const psql = `psql -X -q -tA -v ON_ERROR_STOP=1 -d ${database}`;
-  const cmd = admin.password === undefined
-    ? `sudo -u postgres ${psql}`
-    : `${psql} -w -h 127.0.0.1 -U postgres`;
+  let cmd = `${psql} -w -h 127.0.0.1 -U postgres`;
+  // -w: a password prompt would wait unseen behind the spinner.
+  if (admin.self) cmd = `${psql} -w`;
+  else if (admin.password === undefined) cmd = `sudo -u postgres ${psql}`;
   const env = admin.password === undefined ? process.env : { ...process.env, PGPASSWORD: admin.password };
   try {
     // cwd: the postgres user can't read most home folders, and psql warns.
@@ -2115,20 +2133,22 @@ function readAriDatabaseState(admin) {
       current_setting('server_version_num'),
       (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '${ARI_DB_NAME}');
   `));
-  // Anything in it at all: schemas besides public, or tables, views,
-  // sequences or functions in public.
-  const objectCount = state.owner
-    ? Number(adminSql(admin, `
-        SELECT
-          (SELECT count(*) FROM pg_namespace
-            WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\\_%')
-          + (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-              WHERE n.nspname = 'public')
-          + (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-              WHERE n.nspname = 'public');
-      `, ARI_DB_NAME))
-    : 0;
+  const objectCount = state.owner ? databaseObjectCount(admin, ARI_DB_NAME) : 0;
   return { ...state, objectCount };
+}
+
+// What is in `database` at all: schemas besides public, or tables, views,
+// sequences or functions in public. 0 when it is empty.
+function databaseObjectCount(admin, database) {
+  return Number(adminSql(admin, `
+    SELECT
+      (SELECT count(*) FROM pg_namespace
+        WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\\_%')
+      + (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public')
+      + (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public');
+  `, database));
 }
 
 // sudo asks for the user's password here, in the open, rather than under a
@@ -2369,7 +2389,8 @@ async function setupLocalPostgres(targetDir) {
     console.log(`  ${SYM_CHECK} Using the database already set in .env.local`);
     dbUrl = existing.url;
   } else if (PLATFORM === 'darwin') {
-    if (await createMacDatabase()) dbUrl = 'postgresql://localhost:5432/ari';
+    const database = await createMacDatabase();
+    if (database) dbUrl = `postgresql://localhost:5432/${database}`;
   } else {
     dbUrl = await setUpAriDatabase(targetDir, isWin);
   }
@@ -2378,6 +2399,7 @@ async function setupLocalPostgres(targetDir) {
     return result;
   }
   result.dbCreated = true;
+  result.dbName = databaseNameOf(dbUrl);
   await initializeSchema(targetDir, dbUrl, result);
   // A kept URL stays exactly as written: requoted, it could read differently
   // to the ./ari of 2.2.0 and earlier, which takes `\$` and backticks as written.
@@ -2385,21 +2407,63 @@ async function setupLocalPostgres(targetDir) {
   return result;
 }
 
-// macOS: Homebrew's PostgreSQL makes the user's own account its superuser.
+// The database a DATABASE_URL names; null when it can't be read.
+function databaseNameOf(url) {
+  try {
+    return decodeURIComponent(new URL(url).pathname.slice(1)) || null;
+  } catch {
+    return null;
+  }
+}
+
+const MAC_DATABASE_NAMES = 99;
+
+// macOS: the database this install gets. "ari", unless it holds anything:
+// that is another install's data, or another app's. setup.sql is not run
+// over it, and two installs can't share one database, each with its own
+// BETTER_AUTH_SECRET. Then the first of "ari_2", "ari_3", … that is new or
+// empty. `objectCount(name)` is null when there is no such database. Null
+// when every name is taken.
+function pickMacDatabase(objectCount) {
+  for (let n = 1; n <= MAC_DATABASE_NAMES; n++) {
+    const name = n === 1 ? ARI_DB_NAME : `${ARI_DB_NAME}_${n}`;
+    const count = objectCount(name);
+    if (count === null) return { name, action: 'create' };
+    if (count === 0) return { name, action: 'use' };
+  }
+  return null;
+}
+
+// macOS: Homebrew's PostgreSQL makes the user's own account its superuser, so
+// psql and createdb run as that account. Returns the name of the database
+// this install uses, or null after saying why there is none.
 async function createMacDatabase() {
+  const admin = { self: true };
   const spinner = new Spinner();
   spinner.start('Creating database…');
-  const dbList = run('psql -lqt') || '';
-  if (dbList.split('\n').some(line => line.trim().startsWith('ari ') || line.trim().startsWith('ari|'))) {
-    spinner.success('Database "ari" already exists');
-    return true;
-  }
   try {
-    await runAsync('createdb ari');
-    spinner.success('Database "ari" created');
-    return true;
+    const existing = new Set(adminSql(admin,
+      `SELECT datname FROM pg_database WHERE datname ~ '^${ARI_DB_NAME}(_[0-9]+)?$';`,
+    ).split('\n'));
+    const pick = pickMacDatabase((name) => {
+      if (!existing.has(name)) return null;
+      // One that can't be looked into counts as taken.
+      try { return databaseObjectCount(admin, name); } catch { return Infinity; }
+    });
+    if (!pick) {
+      spinner.error(`Databases "${ARI_DB_NAME}" to "${ARI_DB_NAME}_${MAC_DATABASE_NAMES}" all hold data`);
+      console.log(`  ${dim('Set DATABASE_URL in .env.local to a database of your choice.')}`);
+      return null;
+    }
+    if (pick.action === 'create') await runAsync(`createdb ${pick.name}`);
+    spinner.success(`Database "${pick.name}" ${pick.action === 'create' ? 'created' : 'ready'}`);
+    if (pick.name !== ARI_DB_NAME) {
+      console.log(`  ${dim(`Database "${ARI_DB_NAME}" already holds data, likely another ARI install's, which the`)}`);
+      console.log(`  ${dim(`installer leaves as it is. This install uses "${pick.name}".`)}`);
+    }
+    return pick.name;
   } catch (e) {
-    spinner.error('Failed to create database "ari"');
+    spinner.error('Could not set up a database for ARI');
     console.log(`  ${dim(e.message.split('\n').slice(0, 3).map(l => l.trim()).filter(Boolean).join('\n  '))}`);
     // Homebrew's postgresql@17 data dir is shared across all macOS user accounts,
     // but only the OS user that first ran `brew install` exists as a PG role.
@@ -2415,7 +2479,7 @@ async function createMacDatabase() {
       console.log(`  ${dim('Or, from the original macOS account that installed Postgres, run:  createuser -s ' + me)}`);
     }
     console.log(`  ${dim('Try manually: createdb ari')}`);
-    return false;
+    return null;
   }
 }
 
@@ -2518,6 +2582,13 @@ async function setupLocalSupabase(targetDir) {
 }
 
 // ── Verification Tests ──────────────────────────────────────────────────────
+
+// The verification line for ARI's dependencies: what `pnpm install` reported,
+// not whether node_modules exists, which a failed install can leave behind.
+function dependenciesCheck(ariResult) {
+  const ok = !!ariResult?.depsInstalled;
+  return { name: 'Dependencies', ok, detail: ok ? 'installed' : 'not installed' };
+}
 
 function runVerification(ariResult, supabaseResult) {
   // Make sure detect() calls below see binaries that were just installed in this
@@ -2635,13 +2706,7 @@ function runVerification(ariResult, supabaseResult) {
     detail: ariCloned ? shortenPath(ariResult.dir) : 'not cloned',
   });
 
-  // Dependencies
-  const depsExist = ariResult && ariResult.dir && fs.existsSync(path.join(ariResult.dir, 'node_modules'));
-  checks.push({
-    name: 'Dependencies',
-    ok: !!depsExist,
-    detail: depsExist ? 'node_modules exists' : 'not installed',
-  });
+  checks.push(dependenciesCheck(ariResult));
 
   // Docker
   const docker = detectDocker();
@@ -2681,9 +2746,9 @@ function runVerification(ariResult, supabaseResult) {
         checks.push({ name: 'Database', ok: false, optional: true, detail: 'kept from .env.local, not checked' });
       } else {
         checks.push({
-          name: 'Database "ari"',
+          name: supabaseResult.dbName ? `Database "${supabaseResult.dbName}"` : 'Database',
           ok: supabaseResult.dbCreated,
-          detail: supabaseResult.dbCreated ? 'created' : 'not created',
+          detail: supabaseResult.dbCreated ? 'ready' : 'not set up',
         });
       }
     }
@@ -2920,12 +2985,15 @@ export {
   ariPasswordFromEnv,
   ariSetupSql,
   canWriteNpmPrefix,
+  chooseDatabaseMode,
   cloneAndSetup,
   concludeInstall,
   decideDatabaseAction,
+  dependenciesCheck,
   existingDatabaseUrl,
   formatEnvValue,
   getInstallCmd,
+  installDependencies,
   installOutcome,
   isLocalDatabaseUrl,
   isPathInUse,
@@ -2933,7 +3001,9 @@ export {
   manualCloneCommand,
   pacmanUpgradeCmd,
   parseAriDatabaseState,
+  parseDatabaseChoice,
   parseWindowsPostgresServices,
+  pickMacDatabase,
   pickWindowsPostgres,
   pinToRelease,
   planAriRole,
