@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
-import { readFile, writeFile, copyFile, access } from "fs/promises"
+import { readFile, access } from "fs/promises"
 import path from "path"
 import { getAuthenticatedUser } from "@/lib/auth-helpers"
 import { requireAdmin } from "@/lib/api-helpers"
 import { upsertEnvVars } from "@/lib/env-file"
+import { backUpEnvFile, readEnvValue, writeEnvFile } from "@/lib/env-file-server"
 import { z } from "zod"
 import { envSafeString, flattenZodErrors } from "@/lib/validation"
 import {
@@ -91,36 +92,13 @@ async function handleGET() {
     // .env.local doesn't exist yet
   }
 
-  const fileVars = parseEnvFile(envContent)
-
   return NextResponse.json({
-    hasToken: !!fileVars.GITHUB_TOKEN,
-    repoOwner: fileVars.GITHUB_REPO_OWNER ?? "",
-    repoName: fileVars.GITHUB_REPO_NAME ?? "",
+    hasToken: !!readEnvValue(envContent, "GITHUB_TOKEN"),
+    repoOwner: readEnvValue(envContent, "GITHUB_REPO_OWNER") ?? "",
+    repoName: readEnvValue(envContent, "GITHUB_REPO_NAME") ?? "",
     isVercel: false,
     platform: "local",
   })
-}
-
-/**
- * Minimal dotenv parser — extracts KEY=VALUE pairs, ignoring comments.
- * Handles double-quoted values with escape sequences, mirroring `formatEnvValue`.
- */
-function parseEnvFile(source: string): Record<string, string> {
-  const result: Record<string, string> = {}
-  for (const rawLine of source.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (line === "" || line.startsWith("#")) continue
-    const match = line.match(/^([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$/)
-    if (!match) continue
-    const [, key, rawValue] = match
-    let value = rawValue.trim()
-    if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
-      value = value.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\")
-    }
-    if (value !== "") result[key] = value
-  }
-  return result
 }
 
 /**
@@ -218,7 +196,7 @@ async function handlePOST(request: NextRequest) {
   try {
     await access(envPath)
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-")
-    await copyFile(envPath, path.join(projectDir, `.env.local-backup-${timestamp}`))
+    await backUpEnvFile(envPath, path.join(projectDir, `.env.local-backup-${timestamp}`))
   } catch {
     // No existing file to back up
   }
@@ -234,7 +212,7 @@ async function handlePOST(request: NextRequest) {
   }
 
   const updated = upsertEnvVars(existing, updates)
-  await writeFile(envPath, updated, { encoding: "utf-8", mode: 0o600 })
+  await writeEnvFile(envPath, updated)
 
   // Update current process so the values take effect immediately (without a restart).
   if (nextToken === "CLEAR") {

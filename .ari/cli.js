@@ -63,10 +63,10 @@ function run(cmd, opts = {}) {
 /**
  * Value of KEY in an env file, or null when the file/key is absent or the
  * value is empty. One grammar for every reader in this file: the first
- * `KEY=` line wins, surrounding whitespace is trimmed, and a matching pair of
- * outer quotes is stripped (escaped quotes inside a double-quoted value, as
- * written by lib/env-file.ts formatEnvValue(), are left as-is — callers here
- * only need presence or a URL/mode token, never the exact secret).
+ * `KEY=` line wins, surrounding whitespace is trimmed, a matching pair of
+ * outer quotes (' " or `) is stripped and `\$` is read as `$`, which is how
+ * lib/env-file.ts formatEnvValue() writes values. Callers here only need
+ * presence or a URL/mode token, never the exact secret.
  */
 function readEnvKey(file, key) {
   if (!fs.existsSync(file)) return null;
@@ -74,10 +74,10 @@ function readEnvKey(file, key) {
   const match = content.match(new RegExp('^' + key + '=(.*)$', 'm'));
   if (!match) return null;
   let value = match[1].trim();
-  if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value[value.length - 1] === value[0]) {
+  if (value.length >= 2 && `'"\``.includes(value[0]) && value[value.length - 1] === value[0]) {
     value = value.slice(1, -1);
   }
-  return value || null;
+  return value.replace(/\\\$/g, '$') || null;
 }
 
 function getDbMode() {

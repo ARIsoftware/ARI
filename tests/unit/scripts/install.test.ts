@@ -7,7 +7,8 @@ import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { upsertEnvVars } from '@/lib/env-file'
+import { canWriteEnvValue, formatEnvValue, upsertEnvVars } from '@/lib/env-file'
+import { hardEnvValues, loadLikeNext } from '../lib/env-file-fixtures'
 
 type CloneResult = {
   cloned: boolean
@@ -28,6 +29,11 @@ type Installer = {
   ariDatabaseUrl: (password: string, database?: string) => string
   ariPasswordFromEnv: (text: string) => string | null
   decideDatabaseAction: (state: { owner: string | null; objectCount: number }) => string
+  existingDatabaseUrl: (
+    text: string,
+    dbMode: string,
+  ) => { url: string } | { unreadable: true } | null
+  formatEnvValue: (value: string) => string
   isLocalDatabaseUrl: (url: string) => boolean
   ariSetupSql: (
     roleAction: string,
@@ -429,6 +435,7 @@ describe("ARI's own database login", () => {
     [{ ...role, workingPassword: 'abc-DEF_123', databaseInUse: true }, 'keep'],
     [{ ...role, workingPassword: 'abc-DEF_123', ownsOtherDatabases: true }, 'keep'],
     [{ ...role, roleIsOurs: false }, 'refuse-not-ours'],
+    [{ ...role, roleIsOurs: false, workingPassword: 'abc-DEF_123' }, 'refuse-not-ours'],
     [{ ...role, ownsOtherDatabases: true }, 'refuse-not-ours'],
     [{ ...role, databaseInUse: true }, 'refuse-in-use'],
     [role, 'reset'],
@@ -438,7 +445,7 @@ describe("ARI's own database login", () => {
 
   it('is not a superuser on PostgreSQL 15+, and may set the one setting setup.sql needs', () => {
     expect(installer.ariSetupSql('create', 'create', 'V', 150000)).toEqual([
-      "CREATE ROLE ari LOGIN CREATEROLE PASSWORD 'V'; " +
+      "CREATE ROLE ari LOGIN CREATEROLE NOSUPERUSER PASSWORD 'V'; " +
         "COMMENT ON ROLE ari IS 'ARI database login, created by the ARI installer';",
       'GRANT SET ON PARAMETER session_replication_role TO ari;',
       'CREATE DATABASE ari OWNER ari;',
@@ -453,8 +460,9 @@ describe("ARI's own database login", () => {
   })
 
   it('keeps the password and the database when both are in place', () => {
+    // NOSUPERUSER: a role made on PostgreSQL 14 or older stops being a superuser.
     expect(installer.ariSetupSql('keep', 'use', 'V', 170004)).toEqual([
-      'ALTER ROLE ari LOGIN CREATEROLE;',
+      'ALTER ROLE ari LOGIN CREATEROLE NOSUPERUSER;',
       'GRANT SET ON PARAMETER session_replication_role TO ari;',
     ])
   })
@@ -528,19 +536,78 @@ describe('.env.local, as the installer writes it', () => {
     expect(installer.upsertEnvVars(source, updates)).toBe(upsertEnvVars(source, updates))
   })
 
-  it.each([
+  it('formats values like lib/env-file.ts does', () => {
+    const values = hardEnvValues()
+    expect(values.map(installer.formatEnvValue)).toEqual(values.map(formatEnvValue))
+  })
+
+  // Values as dotenv's parser gives them, before Next.js expands variables.
+  const reads: [string, string | null][] = [
     ['KEY=value', 'value'],
     ['  KEY = value ', 'value'],
-    ['KEY="a \\"b\\" c"', 'a "b" c'],
+    ['KEY="a \\"b\\" c"', 'a \\"b\\" c'],
+    ['KEY="line\\nbreak"', 'line\nbreak'],
+    ["KEY='no\\nbreak'", 'no\\nbreak'],
+    ['KEY=`back # tick`', 'back # tick'],
+    ['KEY="two\nlines"', 'two\nlines'],
     ['KEY=', ''],
     ['KEY=1\nKEY=2', '2'],
+    ['KEY=1\r\nOTHER=2\r\n', '1'],
     ["KEY='single quoted'", 'single quoted'],
     ['KEY=bare # comment', 'bare'],
+    ['KEY=#only a comment', ''],
     ['KEY="quoted" # comment', 'quoted'],
+    ['KEY: colon', 'colon'],
     ['export KEY=exported', 'exported'],
     ['OTHER=1', null],
-  ])('reads a value from %j', (text, expected) => {
+  ]
+  it.each(reads)('reads a value from %j', (text, expected) => {
     expect(installer.readEnvValue(text, 'KEY')).toBe(expected)
+  })
+
+  it('reads values the way Next.js loads them into ARI', () => {
+    const named = (text: string) => text.replace(/\b(KEY|OTHER)\b/g, 'ARI_INSTALL_TEST_$1')
+    for (const [text] of reads) {
+      expect(installer.readEnvValue(named(text), 'ARI_INSTALL_TEST_KEY')).toBe(
+        loadLikeNext(named(text)).ARI_INSTALL_TEST_KEY ?? null,
+      )
+    }
+  })
+
+  it('finds the DATABASE_URL this mode had, as ARI gets it', () => {
+    const found = (text: string) => installer.existingDatabaseUrl(text, 'postgres')
+    expect(found('ARI_DB_MODE=postgres\nDATABASE_URL=postgresql://a@localhost/ari\n')).toEqual({
+      url: 'postgresql://a@localhost/ari',
+    })
+    expect(found('DATABASE_URL=postgresql://a@localhost/ari\n')).toEqual({
+      url: 'postgresql://a@localhost/ari',
+    })
+    expect(found("DATABASE_URL='postgresql://a:p\\$ss@localhost/ari'")).toEqual({
+      url: 'postgresql://a:p$ss@localhost/ari',
+    })
+    expect(found('ARI_DB_MODE=supabasecloud\nDATABASE_URL=postgresql://cloud\n')).toBeNull()
+    expect(found('DATABASE_URL=\n')).toBeNull()
+    expect(found('OTHER=1\n')).toBeNull()
+  })
+
+  it('reads back every DATABASE_URL it writes, $ included', () => {
+    const urls = hardEnvValues().filter((value) => value && canWriteEnvValue(value))
+    const changed = urls.filter((url) => {
+      const text = installer.upsertEnvVars('ARI_DB_MODE=postgres\n', { DATABASE_URL: url })
+      const found = installer.existingDatabaseUrl(text, 'postgres')
+      return !(found && 'url' in found && found.url === url)
+    })
+    expect(changed).toEqual([])
+  })
+
+  it.each([
+    'postgresql://ari:${DB_PASSWORD}@localhost/ari',
+    'postgresql://ari:$DB_PASSWORD@localhost/ari',
+    'postgresql://$1@localhost/ari',
+  ])("can't read %s, which refers to other variables", (url) => {
+    expect(installer.existingDatabaseUrl(`DATABASE_URL=${url}\n`, 'postgres')).toEqual({
+      unreadable: true,
+    })
   })
 
   it('writes a new file with a secret and the database', () => {
@@ -606,6 +673,19 @@ describe('.env.local, as the installer writes it', () => {
     installer.writeInstallerEnvFile(dir, { dbMode: 'postgres' })
     expect(installer.readEnvValue(read(), 'DATABASE_URL')).toBe('postgresql://mine')
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'makes an existing file and its backup readable only by their owner',
+    () => {
+      fs.writeFileSync(envFile(), 'BETTER_AUTH_SECRET=s\n')
+      fs.chmodSync(envFile(), 0o644)
+      installer.writeInstallerEnvFile(dir, { dbMode: 'postgres', dbUrl: 'postgresql://x' })
+      const mode = (file: string) => fs.statSync(file).mode & 0o777
+      expect(mode(envFile())).toBe(0o600)
+      expect(backups()).toHaveLength(1)
+      expect(mode(path.join(dir, backups()[0]))).toBe(0o600)
+    },
+  )
 
   it('adds a secret to an existing file that has an empty one', () => {
     fs.writeFileSync(envFile(), 'BETTER_AUTH_SECRET=\n')

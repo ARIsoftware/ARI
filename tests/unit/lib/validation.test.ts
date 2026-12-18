@@ -71,6 +71,17 @@ describe('adminPasswordSchema', () => {
   it('accepts passwords with $ and backtick (env-safe)', () => {
     expect(adminPasswordSchema.safeParse('ValidPassword1234$`ok').success).toBe(true)
   })
+
+  it('keeps spaces at the ends: they are part of the password', () => {
+    const result = adminPasswordSchema.safeParse('  ValidPassword123456  ')
+    expect(result.success && result.data).toBe('  ValidPassword123456  ')
+  })
+
+  it("refuses the rare mix of characters an env file can't hold, saying why", () => {
+    const result = adminPasswordSchema.safeParse(`ValidPassword123456'"\`#`)
+    expect(result.success).toBe(false)
+    expect(result.error?.issues[0].message).toMatch(/can't be saved/)
+  })
 })
 
 // ─── safeText ────────────────────────────────────────────────────────────────
@@ -180,6 +191,11 @@ describe('envSafeString', () => {
   it('trims whitespace', () => {
     const result = envSafeString().safeParse('  hello  ')
     expect(result.success && result.data).toBe('hello')
+  })
+
+  it("refuses the rare mix of characters an env file can't hold, once trimmed", () => {
+    expect(envSafeString().safeParse(`  x'"\`y  `).success).toBe(true)
+    expect(envSafeString().safeParse(`x'"\`#y`).success).toBe(false)
   })
 })
 

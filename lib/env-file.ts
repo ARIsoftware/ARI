@@ -8,17 +8,43 @@
 
 import type { DbMode } from '@/lib/db/mode'
 
-// Raw values without spaces, `#`, or quotes are written bare; anything else
-// is double-quote-wrapped with `"` and `\` escaped. Control bytes that would
-// break the line-oriented format are stripped, not escaped — this module is
-// also imported client-side for the live preview, so it must sanitize
-// rather than throw.
+// The ways of writing a value that Next.js reads back unchanged. It loads env
+// files with dotenv, which keeps text in quotes as it is, except that a
+// backslash before the closing quote escapes it and double quotes turn \n and
+// \r into line breaks. Without quotes ("") it reads the rest of the line up to
+// a #, trimmed, and a value starting with a quote would be read as quoted.
+const ENV_QUOTES = ["'", "`", '"', ""]
+
+function readsBackAs(value: string, quote: string): boolean {
+  if (quote === "") return !/^['"`\s]|\s$|#/.test(value)
+  return (
+    !value.includes(quote) &&
+    !value.endsWith("\\") &&
+    (quote !== '"' || !/\\[nr]/.test(value))
+  )
+}
+
+// Whether formatEnvValue can write `value` so that ARI reads it back
+// unchanged. Not with a line break or NUL, and not when no quote fits (the
+// value ends in a backslash, or has ' and ` and also " or \n or \r) while the
+// value also has a #, starts with a quote or whitespace, or ends with
+// whitespace.
+export function canWriteEnvValue(value: string): boolean {
+  return !/[\x00\r\n]/.test(value) && ENV_QUOTES.some((quote) => readsBackAs(value, quote))
+}
+
+// Letters, digits and `_-./:@` are written bare; any other value goes in the
+// first of ENV_QUOTES it reads back from, with every `$` written `\$`:
+// Next.js replaces `$NAME` and `${NAME}` with other variables (dotenv-expand),
+// and `\$` is the one escape it reads. Control bytes that would break the
+// line-oriented format are stripped, not escaped — this module is also
+// imported client-side for the live preview, so it must sanitize rather than
+// throw. Validation keeps values canWriteEnvValue() refuses from being saved.
 export function formatEnvValue(value: string): string {
   const sanitized = value.replace(/[\x00\r\n]/g, "")
-  if (sanitized === "") return ""
-  if (/^[A-Za-z0-9_\-./:@]+$/.test(sanitized)) return sanitized
-  const escaped = sanitized.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
-  return `"${escaped}"`
+  if (/^[A-Za-z0-9_\-./:@]*$/.test(sanitized)) return sanitized
+  const quote = ENV_QUOTES.find((q) => readsBackAs(sanitized, q)) ?? ""
+  return `${quote}${sanitized.replace(/\$/g, "\\$")}${quote}`
 }
 
 // Upsert KEY=VALUE pairs in a dotenv-format string. null value removes the key.
@@ -136,9 +162,10 @@ export function welcomeEnvUpdates(
   set("NEXT_PUBLIC_SUPABASE_URL", fields.supabaseUrl)
   set("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", fields.supabaseAnonKey)
   set("SUPABASE_SECRET_KEY", fields.supabaseSecretKey)
-  if (fields.adminEmail?.trim() && fields.adminPassword?.trim()) {
+  if (fields.adminEmail?.trim() && fields.adminPassword) {
     set("ARI_FIRST_RUN_ADMIN_EMAIL", fields.adminEmail)
-    set("ARI_FIRST_RUN_ADMIN_PASSWORD", fields.adminPassword)
+    // As typed: spaces at either end are part of the password.
+    updates.ARI_FIRST_RUN_ADMIN_PASSWORD = fields.adminPassword
   }
   if (fields.resendApiKey?.trim()) {
     set("RESEND_API_KEY", fields.resendApiKey)
@@ -305,7 +332,8 @@ export function renderEnvFile(
   lines.push("")
 
   const adminEmail = trimmed(fields.adminEmail)
-  const adminPassword = trimmed(fields.adminPassword)
+  // As typed: spaces at either end are part of the password.
+  const adminPassword = fields.adminPassword
   if (adminEmail && adminPassword) {
     lines.push("# Initial Admin Account (First-Run Bootstrap)")
     lines.push(

@@ -1,16 +1,22 @@
 // Shared validation schemas — core app only (welcome, settings, user-preferences).
 // Module-specific validation lives inside each module's own lib/validation.ts.
 import { z } from 'zod'
+import { canWriteEnvValue } from '@/lib/env-file'
 
 // ─── Welcome / Profile shared schemas ────────────────────────────────────
 // Used by /welcome (account + personal tabs), /settings (workspace identity),
 // /api/user-preferences, /api/download-env, /api/setup/vercel-configure.
 
-// Forbidden in any .env.local value — a newline here would inject a new env var
-// into the file. All other chars (quotes, $, backticks, unicode) survive
-// `formatEnvValue`'s quote+escape pass in lib/env-file.ts.
+// What any .env.local value must meet. A newline would inject a new env var
+// into the file. Every other character (quotes, $, backticks, unicode) is
+// written so that ARI reads it back unchanged (formatEnvValue in
+// lib/env-file.ts), except in the rare mix canWriteEnvValue() refuses.
 const ENV_SAFE_VALUE_RE = /^[^\x00\r\n]*$/
 const envSafeMessage = 'Cannot contain newlines or null bytes'
+const envWritableMessage =
+  "This mix of quotes (' \" `), backslashes, # and spaces can't be saved. Change one of these characters."
+const envSafe = (schema: z.ZodString) =>
+  schema.regex(ENV_SAFE_VALUE_RE, envSafeMessage).refine(canWriteEnvValue, envWritableMessage)
 
 export const welcomeEmailSchema = z
   .string()
@@ -20,13 +26,15 @@ export const welcomeEmailSchema = z
   .max(254, 'Email too long (max 254 characters)')
 
 // 18-char min matches Better Auth's configured minLength; 256-char max
-// prevents argon2 DoS. CR/LF/null banned for env-file safety; all other
+// prevents argon2 DoS. Not trimmed: spaces at either end are part of the
+// password. Otherwise only the env-file rules above apply; all other
 // printable chars (`<`, `>`, `"`, `$`, emoji, etc.) are accepted.
-export const adminPasswordSchema = z
-  .string()
-  .min(18, 'Password must be at least 18 characters')
-  .max(256, 'Password too long (max 256 characters)')
-  .regex(ENV_SAFE_VALUE_RE, envSafeMessage)
+export const adminPasswordSchema = envSafe(
+  z
+    .string()
+    .min(18, 'Password must be at least 18 characters')
+    .max(256, 'Password too long (max 256 characters)'),
+)
 
 // Reject `<`, `>`, and control chars so stored names/titles/etc. are always
 // safe to render and the DB stays clean.
@@ -48,11 +56,7 @@ export const httpUrlSchema = z
   .regex(/^https?:\/\//i, 'URL must start with http:// or https://')
 
 export const envSafeString = (max = 5000) =>
-  z
-    .string()
-    .trim()
-    .max(max, `Too long (max ${max} characters)`)
-    .regex(ENV_SAFE_VALUE_RE, envSafeMessage)
+  envSafe(z.string().trim().max(max, `Too long (max ${max} characters)`))
 
 // Single source of truth for the user-preferences profile fields. Consumed by
 // /welcome, /settings, and /api/user-preferences — all three stay in lockstep.

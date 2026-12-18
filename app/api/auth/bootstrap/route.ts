@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { readFile, writeFile } from "node:fs/promises"
+import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { pool } from "@/lib/db/pool"
 import { auth } from "@/lib/auth"
@@ -7,6 +7,7 @@ import { withBootstrapUserCreate } from "@/lib/auth-bootstrap-gate"
 import { setupSql } from "@/lib/db/setup-sql"
 import { ensureAppRole } from "@/lib/db/app-role"
 import { upsertEnvVars } from "@/lib/env-file"
+import { writeEnvFile } from "@/lib/env-file-server"
 import { checkRateLimit, getClientIp, isSameOriginRequest } from "@/lib/modules/public-route-security"
 import { getPlatformLabel, isManagedDeployment } from "@/lib/deployment"
 import { getPgCode } from "@/lib/db/postgres-error"
@@ -70,7 +71,7 @@ async function clearFirstRunAdminCredentials(): Promise<void> {
       ARI_FIRST_RUN_ADMIN_PASSWORD: null,
     })
     if (updated !== content) {
-      await writeFile(envPath, updated, { encoding: "utf-8", mode: 0o600 })
+      await writeEnvFile(envPath, updated)
     }
     delete process.env.ARI_FIRST_RUN_ADMIN_EMAIL
     delete process.env.ARI_FIRST_RUN_ADMIN_PASSWORD

@@ -134,6 +134,19 @@ describe('POST /api/download-env', () => {
     expect(readEnvValue(fs.readFileSync(envPath(), 'utf8'), 'BETTER_AUTH_SECRET')).toBe('fresh')
   })
 
+  it.skipIf(process.platform === 'win32')(
+    'makes an existing .env.local and its backup readable only by their owner',
+    async () => {
+      fs.writeFileSync(envPath(), 'ARI_DB_MODE=postgres\nBETTER_AUTH_SECRET=keep-me\n')
+      fs.chmodSync(envPath(), 0o644)
+      expect((await save({ dbMode: 'postgres' })).status).toBe(200)
+      const mode = (file: string) => fs.statSync(file).mode & 0o777
+      expect(mode(envPath())).toBe(0o600)
+      expect(backups()).toHaveLength(1)
+      expect(mode(path.join(dir, backups()[0]))).toBe(0o600)
+    },
+  )
+
   it('keeps an `export`-prefixed secret', async () => {
     fs.writeFileSync(envPath(), 'export BETTER_AUTH_SECRET=old\n')
     const res = await save({ betterAuthSecret: 'fresh', dbMode: 'postgres' })

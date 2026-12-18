@@ -1030,6 +1030,8 @@ const TOOLS = [
     },
     detect: detectPostgresServer,
     description: 'Database server for ARI data storage.',
+    // Windows: the install above set the postgres password (--superpassword).
+    afterInstall: PLATFORM === 'win32' ? showNewPostgresPassword : null,
     // Stream installer output instead of using a spinner — winget download
     // progress + EDB unpacking progress are useful signal during a multi-
     // minute install.
@@ -1235,6 +1237,7 @@ async function installTools() {
         spinner.success(`${tool.name} ${after.version ? `v${after.version}` : ''} installed`);
       }
       results.push({ ...tool, status: 'installed', version: after.version });
+      tool.afterInstall?.();
     } catch (err) {
       // winget returns non-zero when the package is already installed at the
       // current version. Re-detect: if the binary is actually there, the
@@ -1246,6 +1249,7 @@ async function installTools() {
       if (recheck.installed) {
         spinner.success(`${tool.name} ${recheck.version ? `v${recheck.version}` : ''} already installed`);
         results.push({ ...tool, status: 'installed', version: recheck.version });
+        tool.afterInstall?.();
       } else {
         spinner.error(`Failed to install ${tool.name}`);
         // Show enough lines to surface the underlying installer error (winget,
@@ -1659,14 +1663,20 @@ function printWindowsAuthRecovery(pg) {
 }
 
 // SYNC: formatEnvValue() and upsertEnvVars() are copies of the ones in
-// lib/env-file.ts, which this standalone file cannot import.
-// tests/unit/scripts/install.test.ts runs both copies on the same input.
+// lib/env-file.ts, which this standalone file cannot import (see the comments
+// there). tests/unit/scripts/install.test.ts runs both copies on the same input.
+const ENV_QUOTES = ["'", '`', '"', ''];
+
+function readsBackAs(value, quote) {
+  if (quote === '') return !/^['"`\s]|\s$|#/.test(value);
+  return !value.includes(quote) && !value.endsWith('\\') && (quote !== '"' || !/\\[nr]/.test(value));
+}
+
 function formatEnvValue(value) {
   const sanitized = value.replace(/[\x00\r\n]/g, '');
-  if (sanitized === '') return '';
-  if (/^[A-Za-z0-9_\-./:@]+$/.test(sanitized)) return sanitized;
-  const escaped = sanitized.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  return `"${escaped}"`;
+  if (/^[A-Za-z0-9_\-./:@]*$/.test(sanitized)) return sanitized;
+  const quote = ENV_QUOTES.find((q) => readsBackAs(sanitized, q)) ?? '';
+  return `${quote}${sanitized.replace(/\$/g, '\\$')}${quote}`;
 }
 
 // Upsert KEY=VALUE pairs in a dotenv-format string. null value removes the key.
@@ -1712,19 +1722,22 @@ function upsertEnvVars(source, updates) {
   return output;
 }
 
-// The value of `key` in dotenv text, unquoted; null when the key is absent.
+// One assignment, as the dotenv parse() that Next.js loads env files into ARI
+// with reads it: its pattern, copied because this standalone file cannot
+// import it.
+const ENV_LINE = /^\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?$/gm;
+
+// The value of `key` in dotenv text as dotenv's parse() reads it, before
+// Next.js expands variables in it; null when the key is absent.
 function readEnvValue(text, key) {
   let value = null;
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=(.*)$/.exec(line);
-    if (match && match[1] === key) value = match[2].trim();
+  for (const [, name, raw = ''] of text.replace(/\r\n?/g, '\n').matchAll(ENV_LINE)) {
+    if (name !== key) continue;
+    const trimmed = raw.trim();
+    value = trimmed.replace(/^(['"`])([\s\S]*)\1$/gm, '$2');
+    if (trimmed[0] === '"') value = value.replace(/\\n/g, '\n').replace(/\\r/g, '\r');
   }
-  if (value === null) return null;
-  const doubleQuoted = /^"(.*)"(?:\s+#.*)?$/.exec(value);
-  if (doubleQuoted) return doubleQuoted[1].replace(/\\(["\\])/g, '$1');
-  const singleQuoted = /^'(.*)'(?:\s+#.*)?$/.exec(value);
-  if (singleQuoted) return singleQuoted[1];
-  return value.replace(/\s+#.*$/, '');
+  return value;
 }
 
 function readTextFile(file) {
@@ -1733,6 +1746,20 @@ function readTextFile(file) {
   } catch {
     return null;
   }
+}
+
+// The DATABASE_URL a re-run finds in .env.local text for `dbMode`: { url } as
+// ARI gets it, { unreadable: true } when it refers to other variables, or
+// null when there is none (absent, empty, or another mode's: see
+// writeInstallerEnvFile). Next.js replaces $NAME and ${NAME} (a `$` without
+// a backslash before it) with variables from the environment or other env
+// files, which the installer can't know; `\$` is a plain `$`.
+function existingDatabaseUrl(text, dbMode) {
+  const mode = readEnvValue(text, 'ARI_DB_MODE');
+  const written = readEnvValue(text, 'DATABASE_URL');
+  if (!written || (mode && mode !== dbMode)) return null;
+  if (/(?<!\\)\$\{?\w/.test(written)) return { unreadable: true };
+  return { url: written.replace(/\\\$/g, '$') };
 }
 
 // Writes .env.local for the chosen database mode. An existing file is updated
@@ -1758,6 +1785,10 @@ function writeInstallerEnvFile(targetDir, { dbMode, dbUrl = null }) {
     if (!readEnvValue(existing, 'BETTER_AUTH_SECRET')) updates.BETTER_AUTH_SECRET = newSecret();
     content = upsertEnvVars(existing, updates);
     if (content === existing) return;
+    // Only its owner may read it, nor its backup: a copy keeps the
+    // original's permissions, and writeFileSync's mode applies only to a
+    // file it creates.
+    try { fs.chmodSync(envLocalPath, 0o600); } catch { /* another user's file */ }
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     fs.copyFileSync(envLocalPath, path.join(targetDir, `.env.local-backup-${timestamp}`));
   } else {
@@ -1787,7 +1818,6 @@ function writeInstallerEnvFile(targetDir, { dbMode, dbUrl = null }) {
   }
 
   fs.writeFileSync(envLocalPath, content, { mode: 0o600 });
-  try { fs.chmodSync(envLocalPath, 0o600); } catch { /* overwrite keeps old mode otherwise */ }
 }
 
 async function chooseDatabaseMode() {
@@ -1890,13 +1920,15 @@ function decideDatabaseAction({ owner, objectCount }) {
   return 'refuse';
 }
 
-// What to do with role "ari". Its password is changed only when nothing can
-// depend on the old one: only a role this installer made and that owns no
-// other database, and not while another ARI install's data is in "ari".
+// What to do with role "ari". One this installer didn't make is never
+// changed, even when its password works. Its password is changed only when
+// nothing can depend on the old one: not for a role that owns another
+// database, and not while another ARI install's data is in "ari".
 function planAriRole({ roleExists, workingPassword, roleIsOurs, ownsOtherDatabases, databaseInUse }) {
   if (!roleExists) return 'create';
+  if (!roleIsOurs) return 'refuse-not-ours';
   if (workingPassword) return 'keep';
-  if (!roleIsOurs || ownsOtherDatabases) return 'refuse-not-ours';
+  if (ownsOtherDatabases) return 'refuse-not-ours';
   if (databaseInUse) return 'refuse-in-use';
   return 'reset';
 }
@@ -1906,7 +1938,9 @@ function planAriRole({ roleExists, workingPassword, roleIsOurs, ownsOtherDatabas
 // `serverVersion` is server_version_num (150000 = PostgreSQL 15).
 function ariSetupSql(roleAction, dbAction, verifier, serverVersion) {
   const canGrantSetting = serverVersion >= 150000;
-  const privileges = canGrantSetting ? 'LOGIN CREATEROLE' : 'LOGIN SUPERUSER';
+  // NOSUPERUSER: a role made a superuser on PostgreSQL 14 or older stops
+  // being one once its server is upgraded.
+  const privileges = canGrantSetting ? 'LOGIN CREATEROLE NOSUPERUSER' : 'LOGIN SUPERUSER';
   const statements = [];
   if (roleAction === 'create') {
     statements.push(
@@ -2011,27 +2045,37 @@ function linuxAdminAccess() {
   return null;
 }
 
+// Signs in to PostgreSQL as postgres over TCP with `password` (Windows):
+// 'ok', 'auth' when PostgreSQL turns the password down, or psql's error.
+function probePostgresPassword(password) {
+  try {
+    execSync('psql -X -w -h 127.0.0.1 -U postgres -d postgres -c "SELECT 1"', {
+      env: { ...process.env, PGPASSWORD: password },
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+    return 'ok';
+  } catch (e) {
+    const message = String(e.stderr || e.message).trim();
+    return /password authentication failed|no password supplied/i.test(message) ? 'auth' : message;
+  }
+}
+
+// Windows, right after this run installed PostgreSQL: the postgres password
+// it gave PostgreSQL, when this run made it up. Nothing saves it, so it's
+// shown now, before a later step can fail. Not when PostgreSQL turns it
+// down: the data folder of an earlier install, still in place, keeps its own.
+function showNewPostgresPassword() {
+  if (!POSTGRES_PASSWORD_GENERATED || probePostgresPassword(POSTGRES_PASSWORD) === 'auth') return;
+  console.log(`  ${SYM_WARN} ${yellow(`PostgreSQL's postgres password, set by this install: ${POSTGRES_PASSWORD}`)}`);
+  console.log(`  ${dim('ARI does not need it and has not saved it. Keep it somewhere safe.')}`);
+}
+
 // The postgres password on Windows: the one this installer gave a fresh
 // PostgreSQL, else the one the user types. Null when there is none that works.
 async function windowsAdminAccess() {
-  const probe = (password) => {
-    try {
-      execSync('psql -X -w -h 127.0.0.1 -U postgres -d postgres -c "SELECT 1"', {
-        env: { ...process.env, PGPASSWORD: password },
-        encoding: 'utf8',
-        stdio: 'pipe',
-      });
-      return 'ok';
-    } catch (e) {
-      const message = String(e.stderr || e.message).trim();
-      return /password authentication failed|no password supplied/i.test(message) ? 'auth' : message;
-    }
-  };
-
-  const first = probe(POSTGRES_PASSWORD);
-  if (first === 'ok') {
-    return { password: POSTGRES_PASSWORD, generatedPassword: POSTGRES_PASSWORD_GENERATED ? POSTGRES_PASSWORD : null };
-  }
+  const first = probePostgresPassword(POSTGRES_PASSWORD);
+  if (first === 'ok') return { password: POSTGRES_PASSWORD };
   if (first !== 'auth') {
     console.log(`  ${SYM_CROSS} ${red('Could not connect to PostgreSQL as postgres.')}`);
     console.log(`  ${dim(first.split('\n').slice(0, 3).join('\n  '))}`);
@@ -2044,7 +2088,7 @@ async function windowsAdminAccess() {
     for (let attempt = 0; attempt < 3; attempt++) {
       const password = await askSecret(`  ${dim('postgres password (Enter to skip):')} `);
       if (!password) break;
-      if (probe(password) === 'ok') return { password };
+      if (probePostgresPassword(password) === 'ok') return { password };
       console.log(`  ${SYM_CROSS} ${red("That password didn't work.")}`);
     }
   }
@@ -2133,10 +2177,6 @@ async function setUpAriDatabase(targetDir, isWin) {
       return null;
     }
     spinner.success(dbAction === 'create' ? 'Database "ari" created' : 'Database "ari" ready');
-    if (admin.generatedPassword) {
-      console.log(`  ${SYM_WARN} ${yellow(`PostgreSQL's postgres password, set by this install: ${admin.generatedPassword}`)}`);
-      console.log(`  ${dim('ARI does not need it and has not saved it. Keep it somewhere safe.')}`);
-    }
     return ariDatabaseUrl(password);
   } catch (e) {
     spinner.error('Could not set up the "ari" database');
@@ -2216,25 +2256,26 @@ async function setupLocalPostgres(targetDir) {
   console.log(`  ${SYM_CHECK} PostgreSQL is running`);
   result.pgReady = true;
 
-  if (PLATFORM === 'darwin') {
-    if (!(await createMacDatabase())) {
-      writeEnv(null);
-      return result;
-    }
-    result.dbCreated = true;
-    const dbUrl = 'postgresql://localhost:5432/ari';
-    await initializeSchema(targetDir, dbUrl, result);
-    writeEnv(dbUrl);
+  // 2. Keep the DATABASE_URL already in .env.local when it works: every
+  // install set up before ARI had its own role, or by hand, keeps the
+  // database it has. One the installer can't read can't be checked either,
+  // so it is kept as it is.
+  const existing = existingDatabaseUrl(readTextFile(path.join(targetDir, '.env.local')) ?? '', 'postgres');
+  if (existing?.unreadable) {
+    console.log(`  ${SYM_DASH} Keeping the DATABASE_URL already set in .env.local`);
+    console.log(`  ${dim('It refers to other variables, which only ARI fills in, so the installer could not')}`);
+    console.log(`  ${dim('check it or set up its tables. ARI sets them up when it starts.')}`);
+    result.dbUnchecked = true;
+    writeEnv(null);
     return result;
   }
-
-  // 2. Keep a local DATABASE_URL that already works: every install set up
-  // before ARI had its own role, or by hand, keeps the database it has.
-  const existingUrl = readEnvValue(readTextFile(path.join(targetDir, '.env.local')) ?? '', 'DATABASE_URL');
+  const keepUrl = existing !== null && isLocalDatabaseUrl(existing.url) && await canConnect(targetDir, existing.url);
   let dbUrl = null;
-  if (existingUrl && isLocalDatabaseUrl(existingUrl) && await canConnect(targetDir, existingUrl)) {
+  if (keepUrl) {
     console.log(`  ${SYM_CHECK} Using the database already set in .env.local`);
-    dbUrl = existingUrl;
+    dbUrl = existing.url;
+  } else if (PLATFORM === 'darwin') {
+    if (await createMacDatabase()) dbUrl = 'postgresql://localhost:5432/ari';
   } else {
     dbUrl = await setUpAriDatabase(targetDir, isWin);
   }
@@ -2244,7 +2285,9 @@ async function setupLocalPostgres(targetDir) {
   }
   result.dbCreated = true;
   await initializeSchema(targetDir, dbUrl, result);
-  writeEnv(dbUrl);
+  // A kept URL stays exactly as written: requoted, it could read differently
+  // to the ./ari of 2.2.0 and earlier, which takes `\$` and backticks as written.
+  writeEnv(keepUrl ? null : dbUrl);
   return result;
 }
 
@@ -2540,14 +2583,18 @@ function runVerification(ariResult, supabaseResult) {
         ok: supabaseResult.pgReady,
         detail: supabaseResult.pgReady ? 'running' : 'not reachable',
       });
-      checks.push({
-        name: 'Database "ari"',
-        ok: supabaseResult.dbCreated,
-        detail: supabaseResult.dbCreated ? 'created' : 'not created',
-      });
+      if (supabaseResult.dbUnchecked) {
+        checks.push({ name: 'Database', ok: false, optional: true, detail: 'kept from .env.local, not checked' });
+      } else {
+        checks.push({
+          name: 'Database "ari"',
+          ok: supabaseResult.dbCreated,
+          detail: supabaseResult.dbCreated ? 'created' : 'not created',
+        });
+      }
     }
 
-    if (supabaseResult.schemaInitialized !== undefined) {
+    if (supabaseResult.schemaInitialized !== undefined && !supabaseResult.dbUnchecked) {
       checks.push({
         name: 'Database Schema',
         ok: supabaseResult.schemaInitialized,
@@ -2688,11 +2735,6 @@ function showCompletion(ariResult, supabaseResult) {
     console.log(`    ${DIM_BLUE}${ariStart}${RESET}`);
   }
 
-  if (PLATFORM === 'win32' && supabaseResult && supabaseResult.dbCreated) {
-    console.log('');
-    console.log(`  ${dim('Postgres password is saved in .env.local (DATABASE_URL).')}`);
-  }
-
   console.log('');
   if (supabaseResult && supabaseResult.supabaseStarted) {
     console.log(`  ${dim('Supabase Studio:')} ${blue('http://127.0.0.1:54323')}`);
@@ -2785,6 +2827,8 @@ export {
   cloneAndSetup,
   concludeInstall,
   decideDatabaseAction,
+  existingDatabaseUrl,
+  formatEnvValue,
   installOutcome,
   isLocalDatabaseUrl,
   isPathInUse,
@@ -2800,6 +2844,8 @@ export {
   readEnvValue,
   reportFatal,
   scramVerifier,
+  setupLocalPostgres,
+  showNewPostgresPassword,
   upsertEnvVars,
   writeInstallerEnvFile,
 };

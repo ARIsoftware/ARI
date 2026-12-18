@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest'
+import { hardEnvValues, loadLikeNext } from './env-file-fixtures'
 import {
+  canWriteEnvValue,
   keepsDatabaseUrl,
   welcomeEnvPreview,
   RUNNING_SECRET_COMMENT,
@@ -13,50 +15,73 @@ import {
 // ─── formatEnvValue ─────────────────────────────────────────────────────────
 
 describe('formatEnvValue', () => {
-  it('returns empty string for empty input', () => {
+  it('writes empty and URL-safe values bare', () => {
     expect(formatEnvValue('')).toBe('')
-  })
-
-  it('returns bare value for simple alphanumeric strings', () => {
     expect(formatEnvValue('hello123')).toBe('hello123')
-  })
-
-  it('returns bare value for URL-safe characters', () => {
     expect(formatEnvValue('http://localhost:3000')).toBe('http://localhost:3000')
-  })
-
-  it('returns bare value for strings with allowed symbols', () => {
     expect(formatEnvValue('abc_def-ghi.jkl/@')).toBe('abc_def-ghi.jkl/@')
   })
 
-  it('wraps value with spaces in double quotes', () => {
-    const result = formatEnvValue('hello world')
-    expect(result).toBe('"hello world"')
+  it('puts anything else in single quotes, which dotenv reads as they are', () => {
+    expect(formatEnvValue('hello world')).toBe("'hello world'")
+    expect(formatEnvValue('abc#def')).toBe("'abc#def'")
+    expect(formatEnvValue('path\\to\\file')).toBe("'path\\to\\file'")
+    expect(formatEnvValue('say "hello"')).toBe('\'say "hello"\'')
+    expect(formatEnvValue('café')).toBe("'café'")
+    expect(formatEnvValue('key=value')).toBe("'key=value'")
   })
 
-  it('wraps value with # in double quotes', () => {
-    const result = formatEnvValue('abc#def')
-    expect(result).toBe('"abc#def"')
+  it('writes every $ as \\$, so Next.js does not replace $NAME with a variable', () => {
+    expect(formatEnvValue('pa$$word')).toBe("'pa\\$\\$word'")
+    expect(formatEnvValue('${HOME}')).toBe("'\\${HOME}'")
   })
 
-  it('escapes backslashes inside quoted values', () => {
-    const result = formatEnvValue('path\\to\\file')
-    expect(result).toBe('"path\\\\to\\\\file"')
+  it('uses the first quote the value can sit in', () => {
+    expect(formatEnvValue("it's")).toBe("`it's`")
+    expect(formatEnvValue("it's `x`")).toBe('"it\'s `x`"')
   })
 
-  it('escapes double quotes inside quoted values', () => {
-    const result = formatEnvValue('say "hello"')
-    expect(result).toBe('"say \\"hello\\""')
+  it('does not use double quotes around \\n or \\r, which they turn into line breaks', () => {
+    expect(formatEnvValue("x'`a\\nb")).toBe("x'`a\\nb")
   })
 
-  it('wraps unicode values in quotes', () => {
-    const result = formatEnvValue('café')
-    expect(result).toMatch(/^".*"$/)
+  it('does not use quotes for a value ending in a backslash, which escapes the closing quote', () => {
+    expect(formatEnvValue('ends\\')).toBe('ends\\')
+    expect(formatEnvValue('a b\\')).toBe('a b\\')
+  })
+})
+
+describe('canWriteEnvValue', () => {
+  it('accepts values that fit in a quote, or need none', () => {
+    for (const value of ['', 'plain', 'with space', `x'"\`y`, 'ends in \\']) {
+      expect(canWriteEnvValue(value)).toBe(true)
+    }
   })
 
-  it('wraps value with equals sign in quotes', () => {
-    const result = formatEnvValue('key=value')
-    expect(result).toBe('"key=value"')
+  it('refuses line breaks and NUL', () => {
+    expect(canWriteEnvValue('a\nb')).toBe(false)
+    expect(canWriteEnvValue('a\rb')).toBe(false)
+    expect(canWriteEnvValue('a\x00b')).toBe(false)
+  })
+
+  it('refuses a value no quote fits that bare would also change', () => {
+    expect(canWriteEnvValue(`x'"\`#y`)).toBe(false) // # starts a comment
+    expect(canWriteEnvValue(` x'"\``)).toBe(false) // whitespace at the ends is trimmed
+    expect(canWriteEnvValue(`x'"\`\t`)).toBe(false)
+    expect(canWriteEnvValue(`"x'\``)).toBe(false) // a leading quote is read as quoting
+    expect(canWriteEnvValue(`x'\`\\n#`)).toBe(false) // in double quotes, \n is a line break
+    expect(canWriteEnvValue('#x\\')).toBe(false) // a trailing backslash escapes any quote
+  })
+
+  it('writes every value it accepts so that Next.js reads it back unchanged', () => {
+    const values = hardEnvValues().filter(canWriteEnvValue)
+    const keys = values.map((_, i) => `ARI_ENV_FILE_TEST_${i}`)
+    const file = upsertEnvVars('', Object.fromEntries(keys.map((key, i) => [key, values[i]])))
+
+    const loaded = loadLikeNext(file)
+
+    expect(values.length).toBeGreaterThan(3000)
+    expect(values.filter((value, i) => loaded[keys[i]] !== value)).toEqual([])
   })
 })
 
@@ -106,7 +131,7 @@ describe('upsertEnvVars', () => {
   it('formats values that need quoting', () => {
     const src = 'FOO=old\n'
     const result = upsertEnvVars(src, { FOO: 'has space' })
-    expect(result).toContain('FOO="has space"')
+    expect(result).toContain("FOO='has space'")
   })
 
   it('always ends with a newline', () => {
@@ -228,6 +253,15 @@ describe('renderEnvFile', () => {
     expect(result).not.toContain('ARI_FIRST_RUN_ADMIN_PASSWORD')
   })
 
+  it('writes the admin password as typed, spaces at its ends included', () => {
+    const result = renderEnvFile({
+      adminEmail: ' admin@example.com ',
+      adminPassword: '  supersecretpassword123 ',
+    })
+    expect(result).toContain('ARI_FIRST_RUN_ADMIN_EMAIL=admin@example.com')
+    expect(result).toContain("ARI_FIRST_RUN_ADMIN_PASSWORD='  supersecretpassword123 '")
+  })
+
   it('trims whitespace from field values', () => {
     const result = renderEnvFile({ betterAuthSecret: '  mysecret  ' }, { dbMode: 'postgres' })
     expect(result).toContain('BETTER_AUTH_SECRET=mysecret')
@@ -285,7 +319,7 @@ describe('renderEnvFile', () => {
 
 describe('formatEnvValue — strips line-breaking control bytes', () => {
   it('strips \\n, \\r, and \\x00 so a value can never inject an extra env line', () => {
-    expect(formatEnvValue('abc\nINJECTED=1')).toBe('"abcINJECTED=1"')
+    expect(formatEnvValue('abc\nINJECTED=1')).toBe("'abcINJECTED=1'")
     expect(formatEnvValue('abc\r\ndef')).toBe('abcdef')
     expect(formatEnvValue('a\x00b')).toBe('ab')
   })
@@ -383,10 +417,22 @@ describe('welcomeEnvUpdates', () => {
   it('skips admin credentials unless both are given, and the webhook secret without a Resend key', () => {
     expect(
       welcomeEnvUpdates(
-        { adminEmail: 'a@b.c', adminPassword: ' ', resendWebhookSecret: 'wh' },
+        { adminEmail: 'a@b.c', adminPassword: '', resendWebhookSecret: 'wh' },
         { existing: both },
       ),
     ).toEqual({})
+    expect(welcomeEnvUpdates({ adminEmail: ' ', adminPassword: 'pw' }, { existing: both })).toEqual(
+      {},
+    )
+  })
+
+  it('writes the admin password as typed, spaces at its ends included', () => {
+    expect(
+      welcomeEnvUpdates(
+        { adminEmail: ' a@b.c ', adminPassword: ' pass word ' },
+        { existing: both },
+      ),
+    ).toEqual({ ARI_FIRST_RUN_ADMIN_EMAIL: 'a@b.c', ARI_FIRST_RUN_ADMIN_PASSWORD: ' pass word ' })
   })
 })
 

@@ -1,11 +1,16 @@
 import { NextRequest, NextResponse } from "next/server"
-import { writeFile, copyFile } from "fs/promises"
 import path from "path"
 import { requireAdminIfUsersExist } from "@/lib/auth-helpers"
 import { isCloudflare, isVercel } from "@/lib/deployment"
 import { checkRateLimit, getClientIp, isSameOriginRequest } from "@/lib/modules/public-route-security"
 import { welcomeEnvSaveRequestSchema, flattenZodErrors } from "@/lib/validation"
-import { buildWelcomeEnvFile, readEnvFile, readEnvFilesBelowLocal } from "@/lib/env-file-server"
+import {
+  backUpEnvFile,
+  buildWelcomeEnvFile,
+  readEnvFile,
+  readEnvFilesBelowLocal,
+  writeEnvFile,
+} from "@/lib/env-file-server"
 import { SaveEnvSuccessSchema } from "@/lib/openapi/app-schemas"
 import { registry } from "@/lib/openapi/registry"
 import { ErrorResponseSchema } from "@/lib/openapi/common"
@@ -105,7 +110,7 @@ export async function POST(request: NextRequest) {
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-")
     backupPath = path.join(projectDir, `.env.local-backup-${timestamp}`)
     try {
-      await copyFile(envPath, backupPath)
+      await backUpEnvFile(envPath, backupPath)
     } catch {
       return NextResponse.json(
         { error: "Could not back up .env.local, so it was left unchanged" },
@@ -115,7 +120,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await writeFile(envPath, content, { encoding: "utf-8", mode: 0o600 })
+    await writeEnvFile(envPath, content)
   } catch {
     return NextResponse.json(
       {

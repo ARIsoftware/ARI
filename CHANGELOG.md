@@ -4,6 +4,23 @@ What changed in each ARI release. `./ari update` links here when it offers a rel
 
 Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by their commits: https://github.com/ARIsoftware/ARI/tags
 
+## Unreleased
+
+### Setup
+
+- Values saved to `.env.local` from `/welcome` and Settings → Git now reach ARI exactly as typed. Before, a password, secret or URL containing `$`, `\` or `"` came back changed: `$HOME` was replaced with that variable's value, and backslashes and quotes were doubled, so an admin password like that failed at sign-in. The one mix of characters an env file can't hold (all three quote characters with a `#`, or with a space or quote at the start or end) is refused with a message instead.
+- Spaces at the start or end of the admin password typed in `/welcome` are kept. Before, they were dropped from `.env.local`, and signing in with the password as typed failed.
+- Saving makes `.env.local` and the backup taken before it readable only by you, also when the file was readable by others before.
+
+### Installer
+
+- Re-running the installer keeps a `DATABASE_URL` that already connects exactly as it is written. Before, on macOS it was replaced with `postgresql://localhost:5432/ari`.
+- A `DATABASE_URL` that refers to other variables (such as `${DB_PASSWORD}`) is kept as it is. The installer can't fill those in, so before, it could not connect with it and replaced it.
+- An `ari` login the installer didn't create is never changed, even when the password in `.env.local` works for it. Before, the installer could give such a login more privileges (superuser, on PostgreSQL 14 and older).
+- On PostgreSQL 15 and later, the `ari` login is explicitly not a superuser, so one created as a superuser on PostgreSQL 14 stops being one once the server is upgraded.
+- On Windows, the `postgres` password the installer gives a new PostgreSQL is shown as soon as PostgreSQL is installed. Before, it was shown only once the database step had succeeded, and was lost for good when that step failed.
+- `.env.local` and its backup are readable only by you after the installer updates them.
+
 ## 2.2.1
 
 ### Dependencies

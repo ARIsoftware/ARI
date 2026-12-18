@@ -1,10 +1,10 @@
-// Server-only .env.local reading for the /welcome Save step. Parsing goes
-// through dotenv, the same parser that loads these files into ARI, so what
-// the wizard thinks a file holds is what ARI will actually see (an `export `
-// prefix, a value that is only a comment, the last of two assignments...).
-// Kept apart from lib/env-file.ts, which the browser also loads.
+// Server-only .env.local reading and writing. Parsing goes through dotenv,
+// the same parser that loads these files into ARI, so what the wizard thinks
+// a file holds is what ARI will actually see (an `export ` prefix, a value
+// that is only a comment, the last of two assignments...). Kept apart from
+// lib/env-file.ts, which the browser also loads.
 
-import { readFile } from 'fs/promises'
+import { chmod, copyFile, readFile, writeFile } from 'fs/promises'
 import path from 'path'
 import { parse } from 'dotenv'
 import { dbModeOf, type DbMode } from '@/lib/db/mode'
@@ -115,4 +115,22 @@ export async function readEnvFile(envPath: string): Promise<string | null> {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw err
   }
+}
+
+// Env files hold secrets, so only their owner may read them. writeFile's
+// mode applies only to a file it creates, and a copy keeps its original's
+// permissions, so an existing file is made private before it is backed up or
+// written. One owned by another user can't be; the write still goes ahead.
+async function makePrivate(envPath: string): Promise<void> {
+  await chmod(envPath, 0o600).catch(() => {})
+}
+
+export async function backUpEnvFile(envPath: string, backupPath: string): Promise<void> {
+  await makePrivate(envPath)
+  await copyFile(envPath, backupPath)
+}
+
+export async function writeEnvFile(envPath: string, content: string): Promise<void> {
+  await makePrivate(envPath)
+  await writeFile(envPath, content, { encoding: 'utf-8', mode: 0o600 })
 }
