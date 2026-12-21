@@ -681,13 +681,28 @@ function platformLabel() {
   return PLATFORM;
 }
 
-function getInstallCmd(cmds) {
-  if (typeof cmds === 'string') return cmds;                   // universal command
-  if (PLATFORM === 'win32' && cmds.win32) return cmds.win32;
-  if (PLATFORM === 'darwin' && cmds.darwin) return cmds.darwin;
-  if (PLATFORM === 'linux') {
-    if (cmds.linux && cmds.linux[PKG_MGR]) return cmds.linux[PKG_MGR];
-    if (cmds.linux && cmds.linux.npm) return cmds.linux.npm;   // npm fallback
+// What getInstallCmd decides on. The npm prefix is looked up only when a
+// command needs it, and at the step that runs it: an earlier step can install npm.
+function installEnv() {
+  return { platform: PLATFORM, pkgMgr: PKG_MGR, npmPrefix: () => run('npm config get prefix') };
+}
+
+// A command is a string, or a function of installEnv() for one that depends on
+// the machine (npmGlobalInstall). `linux` is a string for every Linux, or one
+// command per package manager.
+function getInstallCmd(cmds, env = installEnv()) {
+  const cmd = pickInstallCmd(cmds, env);
+  return (typeof cmd === 'function' ? cmd(env) : cmd) || null;
+}
+
+function pickInstallCmd(cmds, env) {
+  if (typeof cmds !== 'object') return cmds;                   // universal command
+  if (env.platform === 'win32' && cmds.win32) return cmds.win32;
+  if (env.platform === 'darwin' && cmds.darwin) return cmds.darwin;
+  if (env.platform === 'linux' && cmds.linux) {
+    if (typeof cmds.linux !== 'object') return cmds.linux;
+    if (cmds.linux[env.pkgMgr]) return cmds.linux[env.pkgMgr];
+    if (cmds.linux.npm) return cmds.linux.npm;                 // npm fallback
   }
   if (cmds.fallback) return cmds.fallback;
   // A Homebrew command is a valid last resort on Linux only when Homebrew
@@ -695,8 +710,65 @@ function getInstallCmd(cmds) {
   // `cmds.darwin` unconditionally, which on brew-less Linux/Windows hosts can
   // only fail with a confusing "try running this manually: brew ..." hint.
   // Null makes installTools print "No install method" and skip.
-  if (cmds.darwin && PLATFORM === 'linux' && run('brew --version')) return cmds.darwin;
+  if (cmds.darwin && env.platform === 'linux' && run('brew --version')) return cmds.darwin;
   return null;
+}
+
+// ── Global npm installs ─────────────────────────────────────────────────────
+// `npm install -g` fails on Linux with the Node.js a distro provides, for two
+// reasons. npm is a package of its own next to nodejs on Arch (Omarchy),
+// Debian/Ubuntu and openSUSE, so it can be missing while node works. And npm's
+// global prefix is /usr there (and with NodeSource), which only root can
+// write. A Node.js from nvm, mise or fnm, or a `prefix` in ~/.npmrc, is the
+// user's own and gets no sudo; neither does root.
+
+// Installs the distro's npm, whose global prefix is /usr.
+const LINUX_NPM_PACKAGE = {
+  apt: 'sudo apt-get install -y npm',
+  dnf: 'sudo dnf install -y npm',
+  pacman: 'sudo pacman -S --noconfirm npm',
+  zypper: 'sudo zypper install -y npm',
+};
+
+function npmGlobalInstall(pkg) {
+  return (env) => {
+    if (env.platform !== 'linux') return `npm install -g ${pkg}`;
+    const prefix = env.npmPrefix();
+    if (!prefix) {
+      const installNpm = LINUX_NPM_PACKAGE[env.pkgMgr];
+      return installNpm ? `${installNpm} && sudo npm install -g ${pkg}` : null;
+    }
+    return `${canWriteNpmPrefix(prefix) ? '' : 'sudo '}npm install -g ${pkg}`;
+  };
+}
+
+// pacman downloads the files its package list names, as of the last sync. Once
+// a package is updated, mirrors drop the old file, so an install from an older
+// list fails (404) until the system is upgraded. Omarchy's pacman hook refuses
+// a direct `pacman -Syu` (its upgrades go through `omarchy update`), and
+// `pacman -Sy <pkg>` is a partial upgrade, which Arch does not support.
+function pacmanUpgradeCmd(cmd, { omarchy }) {
+  if (!/\bpacman -S /.test(cmd)) return null;
+  return omarchy() ? 'omarchy update' : 'sudo pacman -Syu';
+}
+
+// npm -g puts packages in <prefix>/lib/node_modules and links their commands
+// into <prefix>/bin, creating either when missing.
+function canWriteNpmPrefix(prefix) {
+  return [path.join(prefix, 'lib', 'node_modules'), path.join(prefix, 'bin')].every((dir) => {
+    let existing = dir;
+    while (!fs.existsSync(existing)) {
+      const parent = path.dirname(existing);
+      if (parent === existing) return false;
+      existing = parent;
+    }
+    try {
+      fs.accessSync(existing, fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 // ── Detection Functions ─────────────────────────────────────────────────────
@@ -753,8 +825,15 @@ function detectSupabaseCli() {
   return { installed: !!out, version: out ? parseVersion(out) : null };
 }
 
+// Claude Code's native installer (Linux) puts the command in ~/.local/bin,
+// which is not on every PATH.
+const CLAUDE_NATIVE_BIN = path.join(os.homedir(), '.local', 'bin', 'claude');
+
 function detectClaudeCode() {
-  const out = run('claude --version');
+  let out = run('claude --version');
+  if (!out && PLATFORM === 'linux' && fs.existsSync(CLAUDE_NATIVE_BIN)) {
+    out = run(`"${CLAUDE_NATIVE_BIN}" --version`);
+  }
   return { installed: !!out, version: out ? parseVersion(out) : null };
 }
 
@@ -962,7 +1041,9 @@ const TOOLS = [
     required: true,
     installCmds: {
       darwin: 'brew install pnpm',
-      fallback: 'npm install -g pnpm',
+      // Arch ships pnpm itself, and can have node without npm (Omarchy does).
+      linux: { pacman: 'sudo pacman -S --noconfirm pnpm' },
+      fallback: npmGlobalInstall('pnpm'),
     },
     detect: detectPnpm,
     description: 'Fast, disk space efficient package manager used by ARI.',
@@ -971,7 +1052,7 @@ const TOOLS = [
     id: 'vercel',
     name: 'Vercel CLI',
     required: false,
-    installCmds: 'npm install -g vercel',
+    installCmds: npmGlobalInstall('vercel'),
     detect: detectVercelCli,
     description: 'Deploy and manage ARI on Vercel hosting.',
   },
@@ -1122,8 +1203,15 @@ const TOOLS = [
     required: true,
     installCmds: {
       darwin: 'brew install --cask claude-code',
-      fallback: 'npm install -g @anthropic-ai/claude-code',
+      // The native installer: no npm and no sudo, and it can update itself
+      // (a sudo npm install could not).
+      linux: 'curl -fsSL https://claude.ai/install.sh | bash',
+      fallback: npmGlobalInstall('@anthropic-ai/claude-code'),
     },
+    // sh has no pipefail: a failed download pipes nothing into bash, which
+    // exits 0. detectClaudeCode finds every native install, so one that exits
+    // 0 and is not detected has failed.
+    verifyAfterInstall: PLATFORM === 'linux',
     detect: detectClaudeCode,
     description: 'AI-powered coding assistant for building and customizing ARI.',
   },
@@ -1261,6 +1349,12 @@ async function installTools() {
         // and this output lands in the PowerShell transcript that the docs tell
         // users to share when reporting issues.
         console.log(`  ${DIM_BLUE}${cmd.split(POSTGRES_PASSWORD).join('***')}${RESET}`);
+        const upgrade = pacmanUpgradeCmd(cmd, { omarchy: () => !!run('command -v omarchy') });
+        if (upgrade) {
+          console.log('');
+          console.log(`  ${dim("If pacman couldn't download a package, update your system first:")}`);
+          console.log(`  ${DIM_BLUE}${upgrade}${RESET}`);
+        }
         results.push({ ...tool, status: 'failed', version: null });
       }
     }
@@ -2820,20 +2914,24 @@ async function main() {
 // Exported for the tests, which import this file with ARI_INSTALLER_IMPORT_ONLY=1
 // so that it defines everything and runs nothing. Anything else runs the installer.
 export {
+  TOOLS,
   adminSql,
   ariDatabaseUrl,
   ariPasswordFromEnv,
   ariSetupSql,
+  canWriteNpmPrefix,
   cloneAndSetup,
   concludeInstall,
   decideDatabaseAction,
   existingDatabaseUrl,
   formatEnvValue,
+  getInstallCmd,
   installOutcome,
   isLocalDatabaseUrl,
   isPathInUse,
   isYes,
   manualCloneCommand,
+  pacmanUpgradeCmd,
   parseAriDatabaseState,
   parseWindowsPostgresServices,
   pickWindowsPostgres,

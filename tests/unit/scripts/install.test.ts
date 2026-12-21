@@ -63,15 +63,175 @@ type Installer = {
     opts: { dbMode: string; dbUrl?: string | null },
   ) => void
 }
+type InstallEnv = { platform: string; pkgMgr: string; npmPrefix: () => string | null }
+type Tool = { id: string; installCmds: unknown }
+type ToolInstaller = {
+  TOOLS: Tool[]
+  getInstallCmd: (cmds: unknown, env: InstallEnv) => string | null
+  canWriteNpmPrefix: (prefix: string) => boolean
+  pacmanUpgradeCmd: (cmd: string, opts: { omarchy: () => boolean }) => string | null
+}
 type WinService = { service: string; version: string; dataDir: string | null; running: boolean }
 type WinPostgres = { version: string; service: string; dataDir: string }
 
-let installer: Installer
+let installer: Installer & ToolInstaller
 
 beforeAll(async () => {
   // Defines everything, runs nothing.
   vi.stubEnv('ARI_INSTALLER_IMPORT_ONLY', '1')
-  installer = (await import('@/scripts/install.mjs')) as unknown as Installer
+  installer = (await import('@/scripts/install.mjs')) as unknown as Installer & ToolInstaller
+})
+
+describe('install commands for tools that come from npm', () => {
+  let prefix: string
+  const isRoot = process.getuid?.() === 0
+
+  beforeEach(() => {
+    prefix = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-install-npm-'))
+  })
+  afterEach(() => {
+    fs.chmodSync(prefix, 0o755)
+    fs.rmSync(prefix, { recursive: true, force: true })
+  })
+
+  const cmdFor = (id: string, platform: string, pkgMgr: string, npmPrefix: string | null) => {
+    const tool = installer.TOOLS.find((t) => t.id === id)
+    if (!tool) throw new Error(`no tool ${id}`)
+    const lookup = vi.fn(() => npmPrefix)
+    return {
+      cmd: installer.getInstallCmd(tool.installCmds, { platform, pkgMgr, npmPrefix: lookup }),
+      lookup,
+    }
+  }
+
+  it('installs pnpm from the Arch repos, which works without npm (Omarchy)', () => {
+    const { cmd, lookup } = cmdFor('pnpm', 'linux', 'pacman', null)
+    expect(cmd).toBe('sudo pacman -S --noconfirm pnpm')
+    expect(lookup).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['apt', 'sudo apt-get install -y npm'],
+    ['dnf', 'sudo dnf install -y npm'],
+    ['zypper', 'sudo zypper install -y npm'],
+  ])('installs npm first on %s when node came without it', (pkgMgr, installNpm) => {
+    expect(cmdFor('pnpm', 'linux', pkgMgr, null).cmd).toBe(
+      `${installNpm} && sudo npm install -g pnpm`,
+    )
+  })
+
+  it('installs npm first for the Vercel CLI on Arch, too', () => {
+    expect(cmdFor('vercel', 'linux', 'pacman', null).cmd).toBe(
+      'sudo pacman -S --noconfirm npm && sudo npm install -g vercel',
+    )
+  })
+
+  it('offers no command without npm and a package manager that can install it', () => {
+    expect(cmdFor('pnpm', 'linux', 'unknown', null).cmd).toBeNull()
+  })
+
+  it('needs no sudo when npm installs globals into a folder of the user (nvm, mise, fnm)', () => {
+    expect(cmdFor('pnpm', 'linux', 'apt', prefix).cmd).toBe('npm install -g pnpm')
+    expect(fs.existsSync(path.join(prefix, 'lib'))).toBe(false)
+  })
+
+  it.skipIf(isRoot || process.platform === 'win32')(
+    'uses sudo when npm installs globals where only root can write (/usr)',
+    () => {
+      fs.chmodSync(prefix, 0o555)
+      expect(cmdFor('pnpm', 'linux', 'apt', prefix).cmd).toBe('sudo npm install -g pnpm')
+      expect(cmdFor('vercel', 'linux', 'dnf', prefix).cmd).toBe('sudo npm install -g vercel')
+    },
+  )
+
+  it.skipIf(isRoot || process.platform === 'win32')(
+    'uses sudo when either folder npm writes to is not writable',
+    () => {
+      fs.mkdirSync(path.join(prefix, 'bin'), { mode: 0o555 })
+      expect(installer.canWriteNpmPrefix(prefix)).toBe(false)
+      fs.chmodSync(path.join(prefix, 'bin'), 0o755)
+      expect(installer.canWriteNpmPrefix(prefix)).toBe(true)
+    },
+  )
+
+  it('installs Claude Code on Linux with its native installer, whatever the package manager', () => {
+    for (const pkgMgr of ['apt', 'dnf', 'pacman', 'zypper', 'unknown']) {
+      const { cmd, lookup } = cmdFor('claude-code', 'linux', pkgMgr, null)
+      expect(cmd).toBe('curl -fsSL https://claude.ai/install.sh | bash')
+      expect(lookup).not.toHaveBeenCalled()
+    }
+  })
+
+  it('keeps macOS on Homebrew and Windows on npm, without looking at npm', () => {
+    expect(cmdFor('pnpm', 'darwin', 'brew', null).cmd).toBe('brew install pnpm')
+    expect(cmdFor('claude-code', 'darwin', 'brew', null).cmd).toBe(
+      'brew install --cask claude-code',
+    )
+    for (const [id, pkg] of [
+      ['pnpm', 'pnpm'],
+      ['vercel', 'vercel'],
+      ['claude-code', '@anthropic-ai/claude-code'],
+    ]) {
+      const { cmd, lookup } = cmdFor(id, 'win32', 'winget', null)
+      expect(cmd).toBe(`npm install -g ${pkg}`)
+      expect(lookup).not.toHaveBeenCalled()
+    }
+  })
+
+  it('still picks the command of the package manager in use', () => {
+    const gh = installer.TOOLS.find((t) => t.id === 'gh')!
+    const env = { platform: 'linux', pkgMgr: 'pacman', npmPrefix: () => null }
+    expect(installer.getInstallCmd(gh.installCmds, env)).toBe(
+      'sudo pacman -S --noconfirm github-cli',
+    )
+    expect(installer.getInstallCmd(gh.installCmds, { ...env, pkgMgr: 'apt' })).toMatch(
+      /apt-get install -y gh$/,
+    )
+  })
+})
+
+describe('the system upgrade suggested when a pacman install fails', () => {
+  const omarchy = () => true
+  const arch = () => false
+
+  it('is `omarchy update` on Omarchy, whose pacman hook refuses a direct pacman -Syu', () => {
+    expect(installer.pacmanUpgradeCmd('sudo pacman -S --noconfirm pnpm', { omarchy })).toBe(
+      'omarchy update',
+    )
+  })
+
+  it('is a full pacman upgrade on any other Arch system, never a partial -Sy', () => {
+    expect(installer.pacmanUpgradeCmd('sudo pacman -S --noconfirm pnpm', { omarchy: arch })).toBe(
+      'sudo pacman -Syu',
+    )
+  })
+
+  it('also follows a command that installs npm with pacman first', () => {
+    const cmd = 'sudo pacman -S --noconfirm npm && sudo npm install -g vercel'
+    expect(installer.pacmanUpgradeCmd(cmd, { omarchy: arch })).toBe('sudo pacman -Syu')
+  })
+
+  it.each([
+    'sudo apt-get install -y gh',
+    'brew install pnpm',
+    'curl -fsSL https://claude.ai/install.sh | bash',
+    'sudo npm install -g pnpm',
+  ])('is not suggested, and Omarchy not looked for, after %s', (cmd) => {
+    const lookup = vi.fn(() => true)
+    expect(installer.pacmanUpgradeCmd(cmd, { omarchy: lookup })).toBeNull()
+    expect(lookup).not.toHaveBeenCalled()
+  })
+
+  it('follows every pacman command the installer can run', () => {
+    const env = { platform: 'linux', pkgMgr: 'pacman', npmPrefix: () => null }
+    const pacmanCmds = installer.TOOLS.map((t) =>
+      installer.getInstallCmd(t.installCmds, env),
+    ).filter((cmd): cmd is string => !!cmd && cmd.includes('pacman'))
+    expect(pacmanCmds.length).toBeGreaterThan(5)
+    for (const cmd of pacmanCmds) {
+      expect(installer.pacmanUpgradeCmd(cmd, { omarchy: arch })).toBe('sudo pacman -Syu')
+    }
+  })
 })
 
 describe('isYes', () => {

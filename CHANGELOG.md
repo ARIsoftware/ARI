@@ -14,6 +14,8 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 ### Installer
 
+- On Linux, pnpm, the Vercel CLI and Claude Code install where Node.js came without npm, as it does on Arch and Omarchy. Before, each failed with `npm: command not found`. pnpm now comes from the Arch repos there, and Claude Code from its native installer on every Linux. Elsewhere npm is installed first when missing, and `sudo` is used only when npm's global folder belongs to root (Node.js from the distro or NodeSource), where `npm install -g` failed before with a permission error.
+- When an install with pacman fails, the installer says how to update the system first, in case pacman couldn't download the package: `omarchy update` on Omarchy, whose pacman hook refuses a direct `pacman -Syu`, and `sudo pacman -Syu` on other Arch systems.
 - Re-running the installer keeps a `DATABASE_URL` that already connects exactly as it is written. Before, on macOS it was replaced with `postgresql://localhost:5432/ari`.
 - A `DATABASE_URL` that refers to other variables (such as `${DB_PASSWORD}`) is kept as it is. The installer can't fill those in, so before, it could not connect with it and replaced it.
 - An `ari` login the installer didn't create is never changed, even when the password in `.env.local` works for it. Before, the installer could give such a login more privileges (superuser, on PostgreSQL 14 and older).
