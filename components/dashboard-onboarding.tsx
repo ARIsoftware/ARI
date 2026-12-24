@@ -247,11 +247,11 @@ export function DashboardOnboarding() {
       // driver.js resets its state BEFORE this hook runs, so driverObj methods
       // like isLastStep() read empty state here — the pre-reset snapshot only
       // arrives via the hook's opts (index = activeIndex at destroy time).
-      onDestroyed: (_element, _step, { index }) => {
-        if (index === steps.length - 1) {
-          markDismissed()
-          router.push('/settings')
-        }
+      // Only the final step's "Settings" button navigates; closing that step via
+      // X or Esc just ends the tour.
+      onDestroyed: (_element, _step, { index, reason }) => {
+        if (index === steps.length - 1) markDismissed()
+        if (reason === 'done') router.push('/settings')
       },
       steps,
     })
