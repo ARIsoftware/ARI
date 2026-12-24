@@ -97,19 +97,17 @@ describe('callLLM — OpenAI-compatible providers', () => {
     expect(body.max_tokens).toBe(400)
   })
 
-  it('returns (no reply) when content is empty', async () => {
+  it('throws when content is empty', async () => {
     vi.mocked(fetch).mockResolvedValueOnce(makeOpenAIResponse(''))
-    const result = await callLLM({ ...BASE_OPTS, provider: 'openai' })
-    expect(result.text).toBe('(no reply)')
+    await expect(callLLM({ ...BASE_OPTS, provider: 'openai' })).rejects.toThrow('empty reply')
   })
 
-  it('returns (no reply) when choices is missing', async () => {
+  it('throws when choices is missing', async () => {
     vi.mocked(fetch).mockResolvedValueOnce({
       ok: true,
       json: async () => ({}),
     } as Response)
-    const result = await callLLM({ ...BASE_OPTS, provider: 'openai' })
-    expect(result.text).toBe('(no reply)')
+    await expect(callLLM({ ...BASE_OPTS, provider: 'openai' })).rejects.toThrow('empty reply')
   })
 
   it('throws on non-ok response from OpenAI provider', async () => {
@@ -197,13 +195,12 @@ describe('callLLM — Anthropic (Claude)', () => {
     expect(result.text).toBe('Only this')
   })
 
-  it('returns (no reply) when content array is empty', async () => {
+  it('throws when content array is empty', async () => {
     vi.mocked(fetch).mockResolvedValueOnce({
       ok: true,
       json: async () => ({ content: [] }),
     } as Response)
-    const result = await callLLM({ ...BASE_OPTS, provider: 'claude' })
-    expect(result.text).toBe('(no reply)')
+    await expect(callLLM({ ...BASE_OPTS, provider: 'claude' })).rejects.toThrow('empty reply')
   })
 
   it('throws on non-ok response', async () => {
@@ -238,13 +235,12 @@ describe('callLLM — Gemini', () => {
     expect(url as string).toContain('key=my-key')
   })
 
-  it('returns (no reply) when no candidates', async () => {
+  it('throws when no candidates', async () => {
     vi.mocked(fetch).mockResolvedValueOnce({
       ok: true,
       json: async () => ({ candidates: [] }),
     } as Response)
-    const result = await callLLM({ ...BASE_OPTS, provider: 'gemini' })
-    expect(result.text).toBe('(no reply)')
+    await expect(callLLM({ ...BASE_OPTS, provider: 'gemini' })).rejects.toThrow('empty reply')
   })
 
   it('concatenates multiple parts', async () => {

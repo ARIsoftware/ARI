@@ -57,6 +57,16 @@ function trimSlash(url: string): string {
 }
 
 /**
+ * An empty reply is a failure: the caller stores the text for the whole day.
+ * It happens when a model spends all of `maxTokens` on thinking.
+ */
+function replyFrom(opts: CallLLMOptions, raw: string): { text: string } {
+  const text = raw.trim()
+  if (!text) throw new Error(`${opts.provider} returned an empty reply (model ${opts.model})`)
+  return { text }
+}
+
+/**
  * OpenAI chat-completions schema. `apiKey` may be null for keyless endpoints
  * (Ollama), in which case no Authorization header is sent.
  */
@@ -84,7 +94,7 @@ async function callOpenAICompatible(
     throw new Error(`${opts.provider} returned ${res.status}: ${await res.text().catch(() => '')}`)
   }
   const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
-  return { text: (json.choices?.[0]?.message?.content ?? '').trim() || '(no reply)' }
+  return replyFrom(opts, json.choices?.[0]?.message?.content ?? '')
 }
 
 async function callAnthropic(opts: CallLLMOptions): Promise<{ text: string }> {
@@ -110,8 +120,7 @@ async function callAnthropic(opts: CallLLMOptions): Promise<{ text: string }> {
     .filter((b) => b.type === 'text')
     .map((b) => b.text ?? '')
     .join('')
-    .trim()
-  return { text: text || '(no reply)' }
+  return replyFrom(opts, text)
 }
 
 async function callGemini(opts: CallLLMOptions): Promise<{ text: string }> {
@@ -132,5 +141,5 @@ async function callGemini(opts: CallLLMOptions): Promise<{ text: string }> {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
   }
   const parts = json.candidates?.[0]?.content?.parts ?? []
-  return { text: parts.map((p) => p.text ?? '').join('').trim() || '(no reply)' }
+  return replyFrom(opts, parts.map((p) => p.text ?? '').join(''))
 }

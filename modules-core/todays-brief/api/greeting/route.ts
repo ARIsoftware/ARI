@@ -92,6 +92,12 @@ export async function GET(request: NextRequest) {
       return createErrorResponse('Unauthorized', 401)
     }
 
+    // Next.js answers HEAD by calling GET. A HEAD probe (the /health page) must
+    // not pay for an LLM call or save a 0-task message as today's greeting.
+    if (request.method === 'HEAD') {
+      return new NextResponse(null, { status: 200 })
+    }
+
     // Name + timezone from the /settings "Name" and "Timezone" fields.
     const prefsRows = await withRLS((db) =>
       db.select({ name: userPreferences.name, timezone: userPreferences.timezone })
@@ -166,7 +172,9 @@ export async function GET(request: NextRequest) {
         provider,
         apiKey,
         model,
-        maxTokens: 200,
+        // The message is ~60 tokens; the rest is room for models that think
+        // before answering, whose thinking counts toward this limit.
+        maxTokens: 1500,
         system:
           'You are a warm, articulate executive secretary writing the opening lines of your principal\'s daily brief. ' +
           'Your tone is encouraging, composed, and quietly confident — never cheesy or over-eager. You have already organized their day for them.',
@@ -178,6 +186,7 @@ export async function GET(request: NextRequest) {
           `Output only the message text, with no surrounding quotes.`,
       })
       message = result.text.replace(/^["'\s]+|["'\s]+$/g, '').trim()
+      if (!message) throw new Error(`${provider} returned only quotes or whitespace (model ${model})`)
     } catch (err) {
       console.error('todays-brief greeting upstream error:', err instanceof Error ? err.message : err)
       return createErrorResponse('The AI provider failed to write the brief. Check the API key and model.', 502)

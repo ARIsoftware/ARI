@@ -13,6 +13,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuthenticatedUser } from '@/lib/auth-helpers'
 import { validateRequestBody, createErrorResponse } from '@/lib/api-helpers'
+import { stripSystemSettings } from '@/lib/modules/user-settings'
 import {
   ModuleTemplateSettingsSchema as SettingsSchema,
   SettingsSavedSchema,
@@ -89,15 +90,12 @@ export async function GET() {
         .limit(1),
     )
 
-    // Strip system-managed bookkeeping keys (e.g. __schema_installed_hash) so
+    // Strip system-managed bookkeeping keys (__schema_installed_hash, menuPriority) so
     // they never reach config UIs. Settings panels merge whatever GET returns
     // into form state and POST it back through a `.strict()` schema, which
-    // would reject these `__`-prefixed keys. They stay in the DB regardless —
+    // would reject these keys. They stay in the DB regardless —
     // the PUT does a JSONB merge that preserves keys not present in the patch.
-    const raw = (data[0]?.settings ?? {}) as Record<string, unknown>
-    const settings = Object.fromEntries(
-      Object.entries(raw).filter(([key]) => !key.startsWith('__')),
-    )
+    const settings = stripSystemSettings(data[0]?.settings)
 
     return NextResponse.json(settings)
   } catch (error) {

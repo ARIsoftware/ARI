@@ -69,7 +69,7 @@ export const AI_PROVIDERS: readonly AiProvider[] = [
     primaryEnvKey: 'ANTHROPIC_API_KEY',
     primaryPlaceholder: '',
     modelEnvKey: 'ANTHROPIC_MODEL',
-    modelPlaceholder: 'claude-sonnet-4-5',
+    modelPlaceholder: 'claude-sonnet-5-6',
   },
   {
     id: 'openai',

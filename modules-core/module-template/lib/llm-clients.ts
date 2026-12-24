@@ -96,7 +96,7 @@ async function callAnthropic(opts: CallLLMOptions): Promise<{ text: string }> {
     body: JSON.stringify({
       model: opts.model,
       system: opts.system,
-      max_tokens: 1024,
+      max_tokens: 4096,
       messages: [{ role: 'user', content: opts.prompt }],
     }),
   })

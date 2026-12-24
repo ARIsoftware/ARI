@@ -67,8 +67,7 @@ describe('callLLM — Claude (Anthropic) nullish coalescence branches', () => {
       ok: true,
       json: async () => ({}),  // no content field at all
     } as Response)
-    const result = await callLLM({ ...BASE_OPTS, provider: 'claude' })
-    expect(result.text).toBe('(no reply)')
+    await expect(callLLM({ ...BASE_OPTS, provider: 'claude' })).rejects.toThrow('empty reply')
   })
 
   it('uses empty string when content block has no text field', async () => {
@@ -79,8 +78,7 @@ describe('callLLM — Claude (Anthropic) nullish coalescence branches', () => {
         content: [{ type: 'text' /* no text property */ }],
       }),
     } as Response)
-    const result = await callLLM({ ...BASE_OPTS, provider: 'claude' })
-    expect(result.text).toBe('(no reply)')
+    await expect(callLLM({ ...BASE_OPTS, provider: 'claude' })).rejects.toThrow('empty reply')
   })
 })
 
@@ -93,7 +91,6 @@ describe('callLLM — Gemini nullish coalescence branches', () => {
         candidates: [{ content: { parts: [{ /* no text property */ }] } }],
       }),
     } as Response)
-    const result = await callLLM({ ...BASE_OPTS, provider: 'gemini' })
-    expect(result.text).toBe('(no reply)')
+    await expect(callLLM({ ...BASE_OPTS, provider: 'gemini' })).rejects.toThrow('empty reply')
   })
 })

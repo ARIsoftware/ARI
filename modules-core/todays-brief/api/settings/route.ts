@@ -11,6 +11,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuthenticatedUser } from '@/lib/auth-helpers'
 import { validateRequestBody, createErrorResponse } from '@/lib/api-helpers'
+import { stripSystemSettings } from '@/lib/modules/user-settings'
 import { TodaysBriefSettingsSchema, SettingsSavedSchema } from '@/modules/todays-brief/lib/validation'
 import { registry } from '@/lib/openapi/registry'
 import { DEFAULT_SECURITY, ErrorResponseSchema, InternalServerErrorResponse, UnauthorizedResponse } from '@/lib/openapi/common'
@@ -65,12 +66,9 @@ export async function GET() {
         .limit(1)
     )
 
-    // Strip system-managed bookkeeping keys (e.g. __schema_installed_hash) so a
+    // Strip system-managed bookkeeping keys (__schema_installed_hash, menuPriority) so a
     // .strict() PUT round-trip from the settings panel never rejects them.
-    const raw = (rows[0]?.settings ?? {}) as Record<string, unknown>
-    const settings = Object.fromEntries(
-      Object.entries(raw).filter(([key]) => !key.startsWith('__'))
-    )
+    const settings = stripSystemSettings(rows[0]?.settings)
 
     return NextResponse.json(settings)
   } catch (error) {

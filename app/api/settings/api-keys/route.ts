@@ -147,7 +147,7 @@ async function handleGET() {
   // deliberately no reveal endpoint: the UI shows the masked value and nothing
   // more, so a stored or env-configured secret can't be read back out.)
   // Secret keys: { configured, masked: "abcd••••wxyz" }
-  // Model keys:  { configured, masked: "claude-sonnet-4-5" } — plaintext, not a secret.
+  // Model keys:  { configured, masked: "claude-sonnet-5-6" } — plaintext, not a secret.
   const result: Record<string, { configured: boolean; masked: string | null }> = {}
   for (const key of SECRET_KEYS) {
     const raw = saved[key]

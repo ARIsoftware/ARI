@@ -449,7 +449,7 @@ describe('ChatSettingsSchema', () => {
     const r = ChatSettingsSchema.safeParse({
       onboardingCompleted: true,
       defaultProvider: 'anthropic',
-      defaultModel: 'claude-sonnet-4-5',
+      defaultModel: 'claude-sonnet-5-6',
     })
     expect(r.success).toBe(true)
   })

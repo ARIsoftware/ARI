@@ -260,7 +260,7 @@ describe('listProviderAvailability', () => {
     expect(list.map((a) => a.provider)).not.toContain('elevenlabs')
     const by = (id: string) => list.find((a) => a.provider === id)
     expect(by('openai')).toEqual({ provider: 'openai', configured: true, configuredModel: 'gpt-saved', defaultModel: 'gpt-5' })
-    expect(by('anthropic')).toEqual({ provider: 'anthropic', configured: true, configuredModel: 'claude-env', defaultModel: 'claude-sonnet-4-5' })
+    expect(by('anthropic')).toEqual({ provider: 'anthropic', configured: true, configuredModel: 'claude-env', defaultModel: 'claude-sonnet-5-6' })
     expect(by('gemini')).toEqual({ provider: 'gemini', configured: false, configuredModel: null, defaultModel: 'gemini-2.5-flash' })
     expect(by('cohere')).toMatchObject({ configured: true, defaultModel: 'command-a-03-2025' })
   })

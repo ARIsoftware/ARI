@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuthenticatedUser } from '@/lib/auth-helpers'
 import { validateRequestBody, createErrorResponse } from '@/lib/api-helpers'
+import { stripSystemSettings } from '@/lib/modules/user-settings'
 import { ChatSettingsSchema, SettingsSavedSchema } from '@/modules/chat/lib/validation'
 import { registry } from '@/lib/openapi/registry'
 import { DEFAULT_SECURITY, ErrorResponseSchema, InternalServerErrorResponse } from '@/lib/openapi/common'
@@ -50,14 +51,11 @@ export async function GET() {
         .limit(1)
     )
 
-    // Strip system-managed bookkeeping keys (e.g. __schema_installed_hash) so
+    // Strip system-managed bookkeeping keys (__schema_installed_hash, menuPriority) so
     // they never reach config UIs — same pattern as module-template. They stay
     // in the DB regardless; the PUT does a JSONB merge that preserves keys not
     // present in the patch.
-    const raw = (rows[0]?.settings ?? {}) as Record<string, unknown>
-    const settings = Object.fromEntries(
-      Object.entries(raw).filter(([key]) => !key.startsWith('__'))
-    )
+    const settings = stripSystemSettings(rows[0]?.settings)
 
     return NextResponse.json(settings)
   } catch (error) {

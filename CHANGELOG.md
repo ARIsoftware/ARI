@@ -6,6 +6,13 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 ## Unreleased
 
+### AI and modules
+
+- The default Claude model is now `claude-sonnet-5-6`. The previous default, `claude-sonnet-4-5`, was retired by Anthropic on November 30, 2026, so every Claude feature failed where no model had been chosen. If you chose `claude-sonnet-4-5` yourself, pick another model in Settings → Integrations or in the module's settings.
+- Today's Brief and Module Template settings can be saved again after the sidebar has been reordered. Before, saving failed with `Unrecognized key: "menuPriority"`.
+- Today's Brief leaves room for models that think before they answer, and an empty reply is reported as an error. Before, "(no reply)" could be saved as the day's message.
+- The module tests on `/health` no longer make Today's Brief call the AI provider and save a message written for a day with no tasks or meetings.
+
 ### Setup
 
 - Values saved to `.env.local` from `/welcome` and Settings → Git now reach ARI exactly as typed. Before, a password, secret or URL containing `$`, `\` or `"` came back changed: `$HOME` was replaced with that variable's value, and backslashes and quotes were doubled, so an admin password like that failed at sign-in. The one mix of characters an env file can't hold (all three quote characters with a `#`, or with a space or quote at the start or end) is refused with a message instead.

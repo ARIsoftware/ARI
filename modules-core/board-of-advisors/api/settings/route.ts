@@ -11,6 +11,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuthenticatedUser } from '@/lib/auth-helpers'
 import { validateRequestBody, createErrorResponse } from '@/lib/api-helpers'
+import { stripSystemSettings } from '@/lib/modules/user-settings'
 import {
   BoardSettingsSchema,
   SettingsSavedSchema,
@@ -64,13 +65,10 @@ export async function GET(_request: NextRequest) {
         .limit(1)
     )
 
-    // Strip system-managed bookkeeping keys (e.g. __schema_installed_hash) so
+    // Strip system-managed bookkeeping keys (__schema_installed_hash, menuPriority) so
     // they never reach config UIs — the PUT schema is `.strict()` and would
     // reject them coming back. The JSONB merge preserves them in the DB.
-    const raw = (data[0]?.settings ?? {}) as Record<string, unknown>
-    const settings = Object.fromEntries(
-      Object.entries(raw).filter(([key]) => !key.startsWith('__'))
-    )
+    const settings = stripSystemSettings(data[0]?.settings)
 
     return NextResponse.json(settings)
   } catch (error) {
