@@ -30,6 +30,10 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 - On Windows, the `postgres` password the installer gives a new PostgreSQL is shown as soon as PostgreSQL is installed. Before, it was shown only once the database step had succeeded, and was lost for good when that step failed.
 - `.env.local` and its backup are readable only by you after the installer updates them.
 
+### Dependencies
+
+- Security updates for Better Auth (now 1.7.31), es-toolkit, parse5 and postcss-selector-parser clear every open `pnpm audit` and Dependabot alert. The Better Auth advisory (GHSA-q747-mqgr-4gh7) is about signing in with a phone number, which ARI doesn't offer.
+
 ## 2.2.1
 
 ### Dependencies

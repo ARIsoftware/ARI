@@ -46,8 +46,12 @@ overrides:
   '@opentelemetry/propagator-jaeger': '>=2.9.0 <3.0.0'
   'fflate@<0.7.0': '>=0.6.11 <0.7.0'
   '@faker-js/faker': '>=10.5.0 <11.0.0'
-  postcss-selector-parser: '>=6.1.5 <7.0.0'
+  postcss-selector-parser: '>=6.1.6 <7.0.0'
   browserslist: '>=4.28.7 <5.0.0'
   'cross-spawn@<8.0.0': '>=7.1.2 <8.0.0'
   'semver@<7.0.0': '>=6.3.2 <7.0.0'
   'semver@>=7.0.0': '>=7.8.6 <8.0.0'
+  es-toolkit: '>=1.53.1 <2.0.0'
+  # These two pull in parse5; from these versions on they use the patched 8.x.
+  hast-util-from-html: '>=2.1.0 <3.0.0'
+  hast-util-raw: '>=9.2.2 <10.0.0'
