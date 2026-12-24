@@ -648,7 +648,7 @@ function showWelcome() {
   console.log('');
   console.log(`    ${SYM_ARROW}  ${bold('Cloudflare Tunnel')}  ${dim('— share ARI over the internet (optional)')}`);
   console.log('');
-  console.log(`    ${SYM_ARROW}  ${bold('Claude Code')}  ${dim('— AI coding assistant')}`);
+  console.log(`    ${SYM_ARROW}  ${bold('Claude Code')}  ${dim('— AI coding assistant (optional)')}`);
   console.log('');
   console.log(`    ${SYM_ARROW}  ${bold('ARI')}  ${dim('— clone repo & install dependencies')}`);
   console.log('');
@@ -1135,7 +1135,7 @@ const TOOLS = [
       },
     },
     detect: detectPsql,
-    description: 'PostgreSQL client for database operations via Claude Code.',
+    description: 'PostgreSQL client for running database commands from the terminal.',
   }]),
   {
     id: 'pgweb',
@@ -1200,7 +1200,8 @@ const TOOLS = [
   {
     id: 'claude-code',
     name: 'Claude Code',
-    required: true,
+    // Optional, and Enter skips it: ARI works with any AI assistant, or none.
+    required: false,
     installCmds: {
       darwin: 'brew install --cask claude-code',
       // The native installer: no npm and no sudo, and it can update itself
@@ -1218,6 +1219,16 @@ const TOOLS = [
 ];
 
 // ── Installation Loop ───────────────────────────────────────────────────────
+
+// The question asked before installing a tool, and what Enter answers.
+// Required tools default to Yes; optional ones default to No unless the
+// entry opts in with `defaultYes` (cloudflared).
+function installPrompt(tool) {
+  return {
+    label: tool.required ? `Install ${tool.name}?` : `Install ${tool.name}? ${dim('(optional)')}`,
+    defaultYes: tool.defaultYes ?? tool.required,
+  };
+}
 
 async function installTools() {
   // Pick up tools installed in a previous run of this script — Node inherits
@@ -1257,12 +1268,7 @@ async function installTools() {
       continue;
     }
 
-    const label = tool.required
-      ? `Install ${tool.name}?`
-      : `Install ${tool.name}? ${dim('(optional)')}`;
-    // Required tools default to Yes; optional ones default to No unless the
-    // entry opts in with `defaultYes` (cloudflared).
-    const defaultYes = tool.defaultYes ?? tool.required;
+    const { label, defaultYes } = installPrompt(tool);
     const shouldInstall = await askYesNo(label, defaultYes);
 
     if (!shouldInstall) {
@@ -2989,12 +2995,14 @@ export {
   cloneAndSetup,
   concludeInstall,
   decideDatabaseAction,
+  detectClaudeCode,
   dependenciesCheck,
   existingDatabaseUrl,
   formatEnvValue,
   getInstallCmd,
   installDependencies,
   installOutcome,
+  installPrompt,
   isLocalDatabaseUrl,
   isPathInUse,
   isYes,

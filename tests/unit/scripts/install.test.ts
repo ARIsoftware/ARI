@@ -70,10 +70,12 @@ type Installer = {
   ) => void
 }
 type InstallEnv = { platform: string; pkgMgr: string; npmPrefix: () => string | null }
-type Tool = { id: string; installCmds: unknown }
+type Tool = { id: string; name: string; required: boolean; installCmds: unknown }
 type ToolInstaller = {
   TOOLS: Tool[]
   getInstallCmd: (cmds: unknown, env: InstallEnv) => string | null
+  installPrompt: (tool: Tool) => { label: string; defaultYes: boolean }
+  detectClaudeCode: () => { installed: boolean; version: string | null }
   canWriteNpmPrefix: (prefix: string) => boolean
   pacmanUpgradeCmd: (cmd: string, opts: { omarchy: () => boolean }) => string | null
 }
@@ -81,6 +83,8 @@ type WinService = { service: string; version: string; dataDir: string | null; ru
 type WinPostgres = { version: string; service: string; dataDir: string }
 
 let installer: Installer & ToolInstaller
+
+const posix = process.platform === 'win32' ? describe.skip : describe
 
 beforeAll(async () => {
   // Defines everything, runs nothing.
@@ -193,6 +197,80 @@ describe('install commands for tools that come from npm', () => {
     expect(installer.getInstallCmd(gh.installCmds, { ...env, pkgMgr: 'apt' })).toMatch(
       /apt-get install -y gh$/,
     )
+  })
+})
+
+describe('the question asked before installing a tool', () => {
+  const tool = (id: string) => {
+    const found = installer.TOOLS.find((t) => t.id === id)
+    if (!found) throw new Error(`no tool ${id}`)
+    return found
+  }
+
+  it('makes Claude Code optional, and Enter skips it: ARI works with any AI, or none', () => {
+    const claude = tool('claude-code')
+    expect(claude.required).toBe(false)
+    expect(installer.installPrompt(claude)).toEqual({
+      label: expect.stringContaining('Install Claude Code? '),
+      defaultYes: false,
+    })
+    expect(installer.installPrompt(claude).label).toContain('(optional)')
+  })
+
+  it('installs a required tool on Enter, without calling it optional', () => {
+    expect(installer.installPrompt(tool('pnpm'))).toEqual({
+      label: 'Install pnpm?',
+      defaultYes: true,
+    })
+  })
+
+  it('installs cloudflared on Enter, though it is optional', () => {
+    const prompt = installer.installPrompt(tool('cloudflared'))
+    expect(prompt.defaultYes).toBe(true)
+    expect(prompt.label).toContain('(optional)')
+  })
+})
+
+posix('finding Claude Code after its native installer on Linux', () => {
+  let home: string
+  const nativeBin = () => path.join(home, '.local', 'bin', 'claude')
+
+  // The installer reads the platform and the home folder when it loads.
+  async function linuxInstaller(): Promise<ToolInstaller> {
+    vi.stubEnv('ARI_PLATFORM', 'linux')
+    vi.resetModules()
+    return (await import('@/scripts/install.mjs')) as unknown as ToolInstaller
+  }
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-install-claude-'))
+    const emptyBin = path.join(home, 'empty-bin')
+    fs.mkdirSync(emptyBin)
+    vi.stubEnv('HOME', home)
+    // No `claude` on PATH, not even the one on this machine.
+    vi.stubEnv('PATH', emptyBin)
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    // Keep the file-wide guard: an import without it runs the installer.
+    vi.stubEnv('ARI_INSTALLER_IMPORT_ONLY', '1')
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  it('finds it in ~/.local/bin, where the native installer puts it, when that is not on PATH', async () => {
+    fs.mkdirSync(path.dirname(nativeBin()), { recursive: true })
+    fs.writeFileSync(nativeBin(), '#!/bin/sh\necho "2.1.3 (Claude Code)"\n', { mode: 0o755 })
+    expect((await linuxInstaller()).detectClaudeCode()).toEqual({
+      installed: true,
+      version: '2.1.3',
+    })
+  })
+
+  it('reports it missing when neither PATH nor ~/.local/bin has it', async () => {
+    expect((await linuxInstaller()).detectClaudeCode()).toEqual({
+      installed: false,
+      version: null,
+    })
   })
 })
 
