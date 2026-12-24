@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { usePathname } from 'next/navigation'
+import { usePathname, useRouter } from 'next/navigation'
 import { ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { WELCOME_FONT_FAMILY } from '@/lib/theme/fonts'
@@ -45,6 +45,7 @@ const spaceGrotesk = { fontFamily: WELCOME_FONT_FAMILY }
  */
 export function DashboardOnboarding() {
   const pathname = usePathname()
+  const router = useRouter()
   const onDashboard = pathname === '/dashboard'
   const { data: prefs } = useUserPreferences({ enabled: onDashboard })
   const { mutate: savePrefs } = useUpdateUserPreferences()
@@ -199,7 +200,7 @@ export function DashboardOnboarding() {
           // driver.js renders description as HTML, so the docs link works here;
           // link styling lives under .ari-tour in globals.css.
           description:
-            'Make ARI yours - install modules, pick a theme, and arrange the dashboard the way you like it. Want to go deeper? <a href="https://ari.software/docs" target="_blank" rel="noopener noreferrer">Read the ARI docs</a> to learn how to use and manage ARI - and even create your own modules.',
+            'Make ARI yours - install modules, pick a theme, and arrange the dashboard the way you like it. Want to go deeper? <a href="https://ari.software/docs" target="_blank" rel="noopener noreferrer">Read the ARI docs</a> to learn how to use and manage ARI - and even create your own modules.<br><br>Next, visit the Settings page to configure and customize your environment.',
         },
       },
     ]
@@ -239,7 +240,7 @@ export function DashboardOnboarding() {
       },
       nextBtnText: 'Next →',
       prevBtnText: '← Back',
-      doneBtnText: 'Done',
+      doneBtnText: 'Settings',
       progressText: '{{current}} of {{total}}',
       // Reaching the final step counts as completing onboarding; bailing out
       // earlier (Esc, X, overlay click) leaves the popup armed for next visit.
@@ -247,7 +248,10 @@ export function DashboardOnboarding() {
       // like isLastStep() read empty state here — the pre-reset snapshot only
       // arrives via the hook's opts (index = activeIndex at destroy time).
       onDestroyed: (_element, _step, { index }) => {
-        if (index === steps.length - 1) markDismissed()
+        if (index === steps.length - 1) {
+          markDismissed()
+          router.push('/settings')
+        }
       },
       steps,
     })
