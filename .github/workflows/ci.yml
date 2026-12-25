@@ -44,3 +44,17 @@ jobs:
       - run: pnpm build
         env:
           ARI_SKIP_TEST_REPORT: '1'
+
+  # The installer's folder and download step on Windows itself. The other
+  # installer suites are POSIX-only.
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm vitest run tests/unit/scripts/install-path.lab.test.ts

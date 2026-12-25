@@ -21,6 +21,7 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 ### Installer
 
+- The installer works on Windows again. Before, it refused every folder, the default one included, with "Install path contains unsupported characters".
 - Claude Code is optional. Pressing Enter at its prompt skips it, and declining no longer says it is required: ARI works with any AI assistant, or none. Before, Enter installed it.
 - On Linux, pnpm, the Vercel CLI and Claude Code install where Node.js came without npm, as it does on Arch and Omarchy. Before, each failed with `npm: command not found`. pnpm now comes from the Arch repos there, and Claude Code from its native installer on every Linux. Elsewhere npm is installed first when missing, and `sudo` is used only when npm's global folder belongs to root (Node.js from the distro or NodeSource), where `npm install -g` failed before with a permission error.
 - When an install with pacman fails, the installer says how to update the system first, in case pacman couldn't download the package: `omarchy update` on Omarchy, whose pacman hook refuses a direct `pacman -Syu`, and `sudo pacman -Syu` on other Arch systems.

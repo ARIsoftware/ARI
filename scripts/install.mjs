@@ -1372,7 +1372,17 @@ async function installTools() {
 // Shell-active characters that must never appear in a path we interpolate
 // into an exec'd command string (even inside double quotes, sh expands $(...)
 // and backticks).
-const SHELL_UNSAFE_PATH_RE = /["'`$\\;|&<>\n\r]/;
+//
+// Windows differs: `\` separates folders there, `'` is an ordinary character
+// inside cmd.exe's double quotes (C:\Users\O'Brien), and `%` expands.
+const UNSAFE_PATH_CHARS = {
+  posix: /["'`$\\;|&<>\n\r]/,
+  win32: /["`$%;|&<>\n\r]/,
+};
+
+function isUnsafeInstallPath(target, platform = process.platform) {
+  return (platform === 'win32' ? UNSAFE_PATH_CHARS.win32 : UNSAFE_PATH_CHARS.posix).test(target);
+}
 
 // ── Setup ARI ───────────────────────────────────────────────────────
 
@@ -1455,7 +1465,7 @@ async function cloneAndSetup({
   // The path is interpolated into shell strings (git clone "..."); inside
   // double quotes sh still expands $(...) and backticks, so reject shell-
   // active characters outright — they're pathological in an install path.
-  if (SHELL_UNSAFE_PATH_RE.test(targetDir)) {
+  if (isUnsafeInstallPath(targetDir)) {
     console.log(`  ${SYM_CROSS} ${red('Install path contains unsupported characters. Skipping clone.')}`);
     return { cloned: false, dir: null };
   }
@@ -1497,7 +1507,7 @@ async function cloneAndSetup({
         return { cloned: false, dir: null };
       }
       targetDir = custom.startsWith('~') ? path.join(os.homedir(), custom.slice(1)) : path.resolve(custom);
-      if (SHELL_UNSAFE_PATH_RE.test(targetDir)) {
+      if (isUnsafeInstallPath(targetDir)) {
         console.log(`  ${SYM_CROSS} ${red('Install path contains unsupported characters. Skipping clone.')}`);
         return { cloned: false, dir: null };
       }
@@ -3004,6 +3014,7 @@ export {
   installOutcome,
   installPrompt,
   isLocalDatabaseUrl,
+  isUnsafeInstallPath,
   isPathInUse,
   isYes,
   manualCloneCommand,
