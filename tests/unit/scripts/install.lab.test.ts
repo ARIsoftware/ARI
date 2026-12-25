@@ -274,18 +274,22 @@ posix('downloading ARI', { timeout: 120_000 }, () => {
       expect(versionIn(existing)).toBe('2.0.8')
     })
 
-    it('does not mistake an unrelated project for ARI, and leaves it alone', async () => {
-      const other = freshPath()
-      fs.mkdirSync(other)
-      fs.writeFileSync(
-        path.join(other, 'package.json'),
-        '{"name":"something-else","version":"1.4.0"}',
-      )
-      const { result } = await run({ version: '2.0.10', answers: [other, 'yes'] })
+    it.each(['2.0.10', undefined])(
+      'does not mistake an unrelated project for ARI, and leaves it alone (%s)',
+      async (version) => {
+        const other = freshPath()
+        fs.mkdirSync(other)
+        fs.writeFileSync(
+          path.join(other, 'package.json'),
+          '{"name":"something-else","version":"1.4.0"}',
+        )
+        const { result, asked } = await run({ version, answers: [other, 'yes'] })
+        expect(asked).not.toContain('Use existing directory?')
 
-      expect(result.dir).toBe(other + '-2')
-      expect(versionIn(other)).toBe('1.4.0')
-    })
+        expect(result.dir).toBe(other + '-2')
+        expect(versionIn(other)).toBe('1.4.0')
+      },
+    )
 
     it.each([
       ['the same folder again', (existing: string) => existing],

@@ -279,6 +279,9 @@ export function createLab(): Lab {
   )
   fs.writeFileSync(path.join(src, 'README.md'), 'ARI lab\n')
   fs.writeFileSync(path.join(src, 'LICENSE'), 'license\n')
+  // What the installer knows an ARI folder by.
+  fs.mkdirSync(path.join(src, 'lib', 'db'), { recursive: true })
+  fs.writeFileSync(path.join(src, 'lib', 'db', 'setup.sql'), '-- lab\n')
 
   const releases: Record<string, string> = {}
   const release = (version: string, feature: string) => {

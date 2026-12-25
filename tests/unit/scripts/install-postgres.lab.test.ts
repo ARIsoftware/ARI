@@ -17,7 +17,10 @@ import { readEnvValue } from '@/lib/env-file-server'
 
 type Result = { dbCreated: boolean; dbUnchecked?: boolean }
 type Installer = {
-  setupLocalPostgres: (targetDir: string) => Promise<Result>
+  setupLocalPostgres: (
+    targetDir: string,
+    opts?: { confirm?: (question: string) => Promise<boolean>; pgStartTimeoutMs?: number },
+  ) => Promise<Result>
   showNewPostgresPassword: () => void
 }
 
@@ -110,7 +113,7 @@ posix('the installer, against stand-in PostgreSQL tools', () => {
       const result = await (await installerOn('darwin')).setupLocalPostgres(target)
 
       expect(databaseUrl()).toBe(url)
-      expect(ran()).toEqual(['pg_isready -q'])
+      expect(ran()).toEqual(['brew list --formula -1', 'pg_isready -q'])
       expect(result.dbCreated).toBe(true)
     })
 
@@ -140,6 +143,59 @@ posix('the installer, against stand-in PostgreSQL tools', () => {
       expect(ran()).toContain('createdb ari')
       expect(databaseUrl()).toBe('postgresql://localhost:5432/ari')
       expect(result.dbCreated).toBe(true)
+    })
+
+    const remote = 'postgresql://me:pw@db.example.com:5432/ari'
+    const remoteEnv = `ARI_DB_MODE=postgres\nDATABASE_URL=${remote}\nBETTER_AUTH_SECRET=s\n`
+
+    it('keeps a DATABASE_URL on another host that connects, and touches no local PostgreSQL', async () => {
+      fs.writeFileSync(envFile(), remoteEnv)
+      vi.stubEnv('ARI_TEST_PG_URLS', remote)
+      const confirm = vi.fn(async () => true)
+
+      const result = await (await installerOn('linux')).setupLocalPostgres(target, { confirm })
+
+      expect(fs.readFileSync(envFile(), 'utf8')).toBe(remoteEnv)
+      expect(ran()).toEqual([])
+      expect(confirm).not.toHaveBeenCalled()
+      expect(result.dbUnchecked).toBe(true)
+      expect(result).not.toHaveProperty('pgReady')
+      expect(printed()).toContain('db.example.com')
+      expect(printed()).not.toContain('pw@')
+    })
+
+    it('asks before replacing one on another host that does not connect', async () => {
+      fs.writeFileSync(envFile(), remoteEnv)
+      const linux = await installerOn('darwin')
+
+      await linux.setupLocalPostgres(target, { confirm: async () => false })
+      expect(fs.readFileSync(envFile(), 'utf8')).toBe(remoteEnv)
+      expect(ran().filter((line) => line.startsWith('createdb'))).toEqual([])
+
+      await linux.setupLocalPostgres(target, { confirm: async () => true })
+      expect(databaseUrl()).toBe('postgresql://localhost:5432/ari')
+    })
+
+    it('waits for a PostgreSQL that takes a moment to start', async () => {
+      const marker = path.join(root, 'tries')
+      fs.writeFileSync(
+        path.join(root, 'bin', 'pg_isready'),
+        `#!/bin/sh\necho x >> "${marker}"\n[ $(wc -l < "${marker}") -ge 4 ]\n`,
+        { mode: 0o755 },
+      )
+      const result = await (await installerOn('darwin')).setupLocalPostgres(target)
+      expect(result.dbCreated).toBe(true)
+    })
+
+    it('starts the PostgreSQL version this Mac has', async () => {
+      fs.writeFileSync(
+        path.join(root, 'bin', 'brew'),
+        '#!/bin/sh\necho "brew $*" >> "$ARI_TEST_RAN_LOG"\n[ "$1" = list ] && printf "libpq\\npostgresql@14\\npostgresql@16\\n"\nexit 0\n',
+        { mode: 0o755 },
+      )
+      fs.writeFileSync(path.join(root, 'bin', 'pg_isready'), '#!/bin/sh\nexit 2\n', { mode: 0o755 })
+      await (await installerOn('darwin')).setupLocalPostgres(target, { pgStartTimeoutMs: 0 })
+      expect(ran()).toContain('brew services start postgresql@16')
     })
 
     it('leaves a DATABASE_URL that refers to other variables as it is, unchecked', async () => {

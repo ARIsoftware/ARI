@@ -479,15 +479,23 @@ function stopPgweb(log = console.log) {
 
 // ── Commands ───────────────────────────────────────────────────────────────
 
+// The Homebrew PostgreSQL this Mac has: 17, which the installer installs, else
+// the newest other version, which the installer uses instead of adding 17.
+// SYNC: parseMacPostgresFormulas() in scripts/install.mjs.
+function macPostgresFormula() {
+  const major = (name) => Number(name.split('@')[1] || 0);
+  const installed = (run('brew list --formula -1') || '').split('\n').filter((name) => /^postgresql(@\d+)?$/.test(name));
+  if (installed.includes('postgresql@17')) return 'postgresql@17';
+  return installed.sort((a, b) => major(b) - major(a))[0] || 'postgresql@17';
+}
+
 function ensurePostgresPath() {
   if (process.platform === 'darwin') {
-    const brewPgBin = '/opt/homebrew/opt/postgresql@17/bin';
-    const brewPgBinIntel = '/usr/local/opt/postgresql@17/bin';
+    const formula = macPostgresFormula();
     const pathEntries = (process.env.PATH || '').split(':');
-    if (fs.existsSync(brewPgBin) && !pathEntries.includes(brewPgBin)) {
-      process.env.PATH = `${brewPgBin}:${process.env.PATH}`;
-    } else if (fs.existsSync(brewPgBinIntel) && !pathEntries.includes(brewPgBinIntel)) {
-      process.env.PATH = `${brewPgBinIntel}:${process.env.PATH}`;
+    for (const prefix of ['/opt/homebrew/opt', '/usr/local/opt']) {
+      const bin = path.join(prefix, formula, 'bin');
+      if (fs.existsSync(bin) && !pathEntries.includes(bin)) process.env.PATH = `${bin}:${process.env.PATH}`;
     }
     return;
   }
@@ -759,7 +767,7 @@ function start(opts = {}) {
     if (!pgReady) {
       log('  ' + DIM + 'Starting PostgreSQL...' + RESET);
       if (process.platform === 'darwin') {
-        run('brew services start postgresql@17');
+        run(`brew services start ${macPostgresFormula()}`);
       } else if (IS_WIN) {
         run('powershell -NoProfile -Command "Get-Service postgresql-x64-* | Start-Service"');
       } else {
@@ -778,7 +786,7 @@ function start(opts = {}) {
     } else {
       log('  ' + YELLOW + '⚠' + RESET + ' PostgreSQL could not be started.');
       if (process.platform === 'darwin') {
-        log('  ' + DIM + 'Try manually: brew services start postgresql@17' + RESET);
+        log('  ' + DIM + 'Try manually: brew services start ' + macPostgresFormula() + RESET);
       } else if (IS_WIN) {
         log('  ' + DIM + 'Try manually: net start postgresql-x64-17  (or open Services.msc)' + RESET);
       } else {
@@ -1109,7 +1117,7 @@ async function stop() {
       // No answer (no terminal) or an unclear one: don't stop a database nobody agreed to stop.
       if (parseYesNo(answer, true)) {
         if (process.platform === 'darwin') {
-          run('brew services stop postgresql@17');
+          run(`brew services stop ${macPostgresFormula()}`);
         } else if (IS_WIN) {
           run('powershell -NoProfile -Command "Get-Service postgresql-x64-* | Stop-Service"');
         } else {
@@ -1267,9 +1275,10 @@ async function doctor() {
 
   const nodeV = run('node --version');
   if (nodeV) {
-    const major = Number(nodeV.replace(/^v/, '').split('.')[0]);
-    if (major >= 18) ok('Node', nodeV);
-    else fail('Node', nodeV + ' (need >= 18)');
+    // SYNC: MIN_NODE_VERSION in scripts/install.mjs.
+    const [major, minor] = nodeV.replace(/^v/, '').split('.').map(Number);
+    if (major > 22 || (major === 22 && minor >= 19)) ok('Node', nodeV);
+    else fail('Node', nodeV + ' (need >= 22.19)');
   } else fail('Node', 'not found');
 
   const pnpmV = run('pnpm --version');
