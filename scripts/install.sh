@@ -135,6 +135,22 @@ if [[ "$ARI_PLATFORM" == "darwin" ]]; then
 fi
 
 # ── Node.js ──────────────────────────────────────────────────────────────────
+# SYNC: MIN_NODE_VERSION in scripts/install.mjs.
+MIN_NODE="22.19.0"
+
+node_version() { node --version 2>/dev/null | sed 's/^v//'; }
+
+# Is version $1 at least $2? (macOS's sort has no -V on older systems.)
+version_at_least() {
+  local a b i
+  IFS=. read -r -a a <<<"$1"; IFS=. read -r -a b <<<"$2"
+  for i in 0 1 2; do
+    if (( 10#${a[i]:-0} > 10#${b[i]:-0} )); then return 0; fi
+    if (( 10#${a[i]:-0} < 10#${b[i]:-0} )); then return 1; fi
+  done
+  return 0
+}
+
 install_node() {
   if [[ "$ARI_PLATFORM" == "darwin" ]]; then
     brew install node
@@ -149,7 +165,7 @@ install_node() {
       zypper) sudo zypper install -y nodejs ;;
       *)
         err "No supported package manager found."
-        echo "  Please install Node.js v18+ manually: https://nodejs.org"
+        echo "  Please install Node.js v${MIN_NODE}+ manually: https://nodejs.org"
         exit 1
         ;;
     esac
@@ -157,16 +173,34 @@ install_node() {
 }
 
 if command -v node &>/dev/null; then
-  NODE_VER="$(node --version 2>/dev/null | sed 's/^v//')"
-  NODE_MAJOR="${NODE_VER%%.*}"
-  if [[ "$NODE_MAJOR" -ge 18 ]]; then
-    : # Node.js is sufficient, continue silently
-  else
-    warn "Node.js v${NODE_VER} found but v18+ is required."
-    install_node
+  NODE_VER="$(node_version || true)"
+  if ! version_at_least "${NODE_VER:-0}" "$MIN_NODE"; then
+    warn "Node.js v${NODE_VER} found, but ARI needs v${MIN_NODE} or newer."
+    # Other projects on this computer may use the old one: ask first.
+    read -rp "  Upgrade Node.js now? [Y/n] " UPGRADE_NODE </dev/tty || UPGRADE_NODE="n"
+    case "$UPGRADE_NODE" in
+      ""|[Yy]|[Yy][Ee][Ss])
+        if [[ "$ARI_PLATFORM" == "darwin" ]] && brew list --formula node &>/dev/null; then
+          brew upgrade node || true
+        else
+          install_node
+        fi
+        ;;
+    esac
   fi
 else
   install_node
+fi
+
+# A version manager (nvm, mise, fnm) can still put an older one first on PATH,
+# and a distro's own package can be older than ARI needs.
+hash -r 2>/dev/null || true
+NODE_VER="$(node_version || true)"
+if ! version_at_least "${NODE_VER:-0}" "$MIN_NODE"; then
+  err "ARI needs Node.js v${MIN_NODE} or newer (found: ${NODE_VER:-none})."
+  echo "  Install the current LTS from https://nodejs.org or with your version manager"
+  echo "  (for example: nvm install --lts), then run this installer again."
+  exit 1
 fi
 
 # ── Hand off to the Node installer ──────────────────────────────────────────

@@ -18,6 +18,7 @@ import os from 'os';
 import crypto from 'crypto';
 import https from 'https';
 import { createRequire } from 'module';
+import { pipeline } from 'stream';
 
 const cjsRequire = createRequire(import.meta.url);
 const ARI_BRANCH = process.env.ARI_BRANCH || 'main';
@@ -328,7 +329,7 @@ function httpGetJson(url, headers = {}, redirectsLeft = 3) {
 function httpDownload(url, destPath, redirectsLeft = 3) {
   assertAllowedDownloadUrl(url);
   return new Promise((resolve, reject) => {
-    https.get(url, { headers: { 'User-Agent': 'ari-installer' } }, (res) => {
+    https.get(url, { headers: { 'User-Agent': 'ari-installer' }, timeout: 30_000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         if (redirectsLeft <= 0) return reject(new Error(`Too many redirects for ${url}`));
@@ -338,11 +339,14 @@ function httpDownload(url, destPath, redirectsLeft = 3) {
       if (res.statusCode !== 200) {
         return reject(new Error(`GET ${url} returned ${res.statusCode}`));
       }
-      const file = fs.createWriteStream(destPath);
-      res.pipe(file);
-      file.on('finish', () => file.close(resolve));
-      file.on('error', (err) => { try { fs.unlinkSync(destPath); } catch {} reject(err); });
-    }).on('error', reject);
+      // pipeline, not pipe: a connection cut off halfway must fail here, not
+      // leave the installer waiting forever.
+      pipeline(res, fs.createWriteStream(destPath), (err) => {
+        if (!err) return resolve();
+        try { fs.unlinkSync(destPath); } catch { /* never created */ }
+        reject(err);
+      });
+    }).on('timeout', function () { this.destroy(new Error(`No answer from ${url}`)); }).on('error', reject);
   });
 }
 
@@ -471,6 +475,39 @@ async function installSupabaseCliWindows() {
     throw new Error(`supabase binary not found after extraction in ${binDir}`);
   }
   return flat;
+}
+
+// The line for this computer's archive in a Supabase CLI checksums.txt:
+// { name, sha256 }, or null.
+function supabaseLinuxAsset(checksums, arch = getLinuxReleaseArch()) {
+  for (const line of checksums.split('\n')) {
+    const [sha256, name = ''] = line.trim().split(/\s+/);
+    if (/^[0-9a-f]{64}$/.test(sha256) && new RegExp(`^supabase_[\\d.]+_linux_${arch}\\.tar\\.gz$`).test(name)) return { name, sha256 };
+  }
+  return null;
+}
+
+// Supabase's own release, checked against its published checksum before sudo
+// puts it in /usr/local/bin, which is on every PATH that `./ari start` gets.
+async function installSupabaseCliLinux() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-supabase-'));
+  const base = 'https://github.com/supabase/cli/releases/latest/download';
+  try {
+    const list = path.join(dir, 'checksums.txt');
+    await httpDownload(`${base}/checksums.txt`, list);
+    const asset = supabaseLinuxAsset(fs.readFileSync(list, 'utf8'));
+    if (!asset) throw new Error(`Supabase publishes no CLI for this computer (${process.arch}).`);
+    const archive = path.join(dir, asset.name);
+    await httpDownload(`${base}/${asset.name}`, archive);
+    const actual = crypto.createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
+    if (actual !== asset.sha256) throw new Error(`Checksum mismatch for ${asset.name}: not installed.`);
+    execSync(`tar -xzf "${archive}" -C "${dir}" supabase`, { stdio: 'pipe' });
+    const sudo = process.getuid?.() === 0 ? [] : ['sudo'];
+    const [cmd, ...args] = [...sudo, 'install', '-m', '755', path.join(dir, 'supabase'), '/usr/local/bin/supabase'];
+    if (spawnSync(cmd, args, { stdio: 'inherit' }).status !== 0) throw new Error('Could not write /usr/local/bin/supabase.');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function findWindowsPsqlExe() {
@@ -795,10 +832,23 @@ function detectBrew() {
   return { installed: !!out, version: out ? parseVersion(out) : null };
 }
 
+// The oldest Node.js that satisfies package.json's packageManager (pnpm 11:
+// 22.13), Next.js (20.9) and every dependency's `engines` (22.19).
+// SYNC: scripts/install.sh, scripts/install.ps1 and ./ari doctor.
+const MIN_NODE_VERSION = '22.19.0';
+
 function detectNode() {
   const out = run('node --version');
   const ver = out ? parseVersion(out) : null;
-  return { installed: !!ver, version: ver, sufficient: ver && !isVersionBelow(ver, '18.0.0') };
+  return { installed: !!ver, version: ver, sufficient: !!ver && !isVersionBelow(ver, MIN_NODE_VERSION) };
+}
+
+function oldNodeMessage(version) {
+  return [
+    `ARI needs Node.js ${MIN_NODE_VERSION} or newer. This computer has ${version}.`,
+    'Install the current LTS from https://nodejs.org, or with your version manager',
+    '(for example: nvm install --lts), then open a new terminal and run the installer again.',
+  ];
 }
 
 function detectGit() {
@@ -885,33 +935,58 @@ function detectPgweb() {
   return { installed: true, version: match ? match[1] : null };
 }
 
+// Homebrew's PostgreSQL formulas on this Mac, 17 first (the version this
+// installer installs), then newest first.
+function parseMacPostgresFormulas(list) {
+  const major = (name) => Number(name.split('@')[1] ?? 0);
+  return String(list ?? '').split('\n').map((name) => name.trim())
+    .filter((name) => /^postgresql(@\d+)?$/.test(name))
+    .sort((a, b) => (major(b) === 17) - (major(a) === 17) || major(b) - major(a));
+}
+
+function macPostgresFormulas() {
+  return parseMacPostgresFormulas(run('brew list --formula -1'));
+}
+
+// Something already listens on PostgreSQL's port: Postgres.app, EDB's
+// installer or another Homebrew version. A second server can't share it.
+function macPostgresPortInUse() {
+  return run('nc -z -w 2 127.0.0.1 5432') !== null;
+}
+
+// The PostgreSQL server program itself. pg_isready and psql are no proof:
+// both come with the client packages.
+const LINUX_SERVER_DIRS = ['/usr/lib/postgresql', '/usr'];
+function findLinuxPostgresServer(roots = LINUX_SERVER_DIRS) {
+  if (run('command -v postgres') !== null) return true;
+  const [versioned, usr] = roots;
+  const list = (dir) => { try { return fs.readdirSync(dir); } catch { return []; } };
+  return [
+    path.join(usr, 'bin', 'postgres'),
+    // Debian and Ubuntu: /usr/lib/postgresql/16/bin
+    ...list(versioned).map((v) => path.join(versioned, v, 'bin', 'postgres')),
+    // openSUSE: /usr/lib/postgresql16/bin
+    ...list(path.join(usr, 'lib')).filter((d) => /^postgresql\d+$/.test(d)).map((d) => path.join(usr, 'lib', d, 'bin', 'postgres')),
+    // postgresql.org's packages on Fedora and RHEL: /usr/pgsql-16/bin
+    ...list(usr).filter((d) => /^pgsql-\d+$/.test(d)).map((d) => path.join(usr, d, 'bin', 'postgres')),
+  ].some((file) => fs.existsSync(file));
+}
+
 function detectPostgresServer() {
-  // Check for actual server installation (not just libpq client)
+  let installed;
   if (PLATFORM === 'darwin') {
-    for (const formula of ['postgresql@17', 'postgresql']) {
-      if (run(`brew list --formula ${formula} 2>/dev/null`) !== null) {
-        const psqlInfo = detectPsql();
-        return { installed: true, version: psqlInfo.version ?? 'unknown' };
-      }
-    }
-    return { installed: false, version: null };
+    installed = macPostgresFormulas().length > 0 || macPostgresPortInUse();
+  } else if (PLATFORM === 'win32') {
+    // EDB's installer puts it in C:\Program Files\PostgreSQL\<v>\bin, which
+    // winget doesn't add to PATH.
+    installed = findWindowsPsqlExe() !== null;
+  } else {
+    // A server that answers counts too, such as one in a container.
+    installed = findLinuxPostgresServer() || run('pg_isready -q') !== null;
   }
-  // On Windows, the EDB installer drops binaries under C:\Program Files\PostgreSQL\<v>\bin.
-  // pg_isready isn't on PATH after winget install, so we check the install dir directly.
-  if (PLATFORM === 'win32') {
-    const exe = findWindowsPsqlExe();
-    if (exe) {
-      const psqlInfo = detectPsql();
-      return { installed: true, version: psqlInfo.version ?? 'unknown' };
-    }
-    return { installed: false, version: null };
-  }
-  // On Linux, pg_isready comes with the server package, not client-only
-  if (run('pg_isready --version') !== null) {
-    const psqlInfo = detectPsql();
-    return { installed: true, version: psqlInfo.version ?? 'unknown' };
-  }
-  return { installed: false, version: null };
+  return installed
+    ? { installed: true, version: detectPsql().version ?? 'unknown' }
+    : { installed: false, version: null };
 }
 
 function detectGhCli() {
@@ -1079,9 +1154,12 @@ const TOOLS = [
       darwin: 'brew install postgresql@17 && brew services start postgresql@17',
       linux: {
         apt: 'sudo apt-get install -y postgresql',
-        dnf: 'sudo dnf install -y postgresql-server && sudo postgresql-setup --initdb && sudo systemctl enable postgresql && sudo systemctl start postgresql',
-        pacman: 'sudo pacman -S --noconfirm postgresql && sudo -u postgres initdb -D /var/lib/postgres/data && sudo systemctl enable postgresql && sudo systemctl start postgresql',
-        zypper: 'sudo zypper install -y postgresql-server && sudo systemctl enable postgresql && sudo systemctl start postgresql',
+        dnf: 'sudo dnf install -y postgresql-server && sudo env PGSETUP_INITDB_OPTIONS="--auth-local=peer --auth-host=scram-sha-256" postgresql-setup --initdb && sudo systemctl enable postgresql && sudo systemctl start postgresql',
+        pacman: 'sudo pacman -S --noconfirm postgresql && sudo -u postgres initdb -D /var/lib/postgres/data --auth-local=peer --auth-host=scram-sha-256 && sudo systemctl enable postgresql && sudo systemctl start postgresql',
+        // openSUSE's service runs initdb itself, on its first start.
+        zypper: 'sudo zypper install -y postgresql-server && ' +
+          "sudo sed -i 's/^POSTGRES_INITDB_OPTS=.*/POSTGRES_INITDB_OPTS=\"--auth-local=peer --auth-host=scram-sha-256\"/' /etc/sysconfig/postgresql && " +
+          'sudo systemctl enable postgresql && sudo systemctl start postgresql',
       },
       // winget-pkgs organizes Postgres by major version (PostgreSQL.PostgreSQL.17,
       // .18, etc.) — there is no bare PostgreSQL.PostgreSQL id. We pin to v17
@@ -1402,6 +1480,12 @@ function isPathInUse(target) {
 // origin free for the user's own repository. Naming it at clone time, rather
 // than renaming afterwards, also works when the user's git is configured with
 // a different default remote name.
+// Is this folder a copy of ARI? By its files, which every release has: the
+// package.json name has changed before, and a fork can change it again.
+function isAriCheckout(dir) {
+  return ['package.json', 'lib/db/setup.sql'].every((file) => fs.existsSync(path.join(dir, file)));
+}
+
 function manualCloneCommand(branch, repoUrl, targetDir) {
   const branchFlag = branch !== 'main' ? ` --branch ${branch}` : '';
   return `git clone --origin upstream${branchFlag} ${repoUrl}${targetDir ? ` "${targetDir}"` : ''}`;
@@ -1480,8 +1564,10 @@ async function cloneAndSetup({
     if (fs.existsSync(packageJson) && wantsNamedRelease) {
       console.log(`  ${SYM_WARN} ${yellow('Directory already exists and contains a project.')}`);
       console.log(`  ${dim(`ARI ${version} will be installed into a new folder, leaving that one as it is.`)}`);
+    } else if (fs.existsSync(packageJson) && !isAriCheckout(targetDir)) {
+      console.log(`  ${SYM_WARN} ${yellow('That folder holds another project, not ARI. It will be left as it is.')}`);
     } else if (fs.existsSync(packageJson)) {
-      console.log(`  ${SYM_WARN} ${yellow('Directory already exists and contains a project.')}`);
+      console.log(`  ${SYM_WARN} ${yellow('Directory already exists and contains ARI.')}`);
       const useExisting = await confirm('Use existing directory?', true);
       if (useExisting) {
         console.log(`  ${SYM_CHECK} Using existing directory: ${dim(targetDir)}`);
@@ -1717,6 +1803,15 @@ async function runSetupSql(targetDir, databaseUrl) {
   }
 }
 
+async function waitUntil(check, timeoutMs, intervalMs = 500) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return true;
+}
+
 // Like runAsync but streams output to terminal (stdio: 'inherit') instead of capturing it
 function spawnAsync(cmd, args, opts) {
   return new Promise((resolve, reject) => {
@@ -1876,6 +1971,18 @@ function existingDatabaseUrl(text, dbMode) {
   return { url: written.replace(/\\\$/g, '$') };
 }
 
+// next.config.mjs and ./ari load .env.supabase.local over .env.local in every
+// database mode, so one left from Local Supabase would keep ARI on that
+// database. Renamed, not deleted; `./ari start` writes a new one in Local
+// Supabase mode.
+function setAsideSupabaseEnv(targetDir) {
+  const file = path.join(targetDir, '.env.supabase.local');
+  if (!fs.existsSync(file)) return;
+  const backup = `.env.supabase.local-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  fs.renameSync(file, path.join(targetDir, backup));
+  console.log(`  ${SYM_DASH} Local Supabase settings set aside in ${backup}`);
+}
+
 // Writes .env.local for the chosen database mode. An existing file is updated
 // in place, after a backup: only ARI_DB_MODE and DATABASE_URL change, and an
 // existing BETTER_AUTH_SECRET is never replaced — it keys the encryption of
@@ -1883,6 +1990,7 @@ function existingDatabaseUrl(text, dbMode) {
 // `dbUrl` null keeps the DATABASE_URL already there only while the mode
 // stays the same.
 function writeInstallerEnvFile(targetDir, { dbMode, dbUrl = null }) {
+  if (dbMode !== 'supabaselocal') setAsideSupabaseEnv(targetDir);
   const envLocalPath = path.join(targetDir, '.env.local');
   const newSecret = () => crypto.randomBytes(32).toString('base64');
   const existing = readTextFile(envLocalPath);
@@ -1945,7 +2053,24 @@ function parseDatabaseChoice(answer) {
   return null;
 }
 
-async function chooseDatabaseMode({ ask = askQuestion } = {}) {
+// Local Supabase needs the Supabase CLI. The tool steps install it on macOS
+// and Windows; on Linux it is offered here, to those who choose this mode.
+async function ensureSupabaseCli() {
+  if (detectSupabaseCli().installed) return true;
+  if (PLATFORM === 'linux' && await askYesNo('Local Supabase needs the Supabase CLI. Install it now? (uses sudo)', true)) {
+    try {
+      await installSupabaseCliLinux();
+      if (detectSupabaseCli().installed) return true;
+    } catch (err) {
+      console.log(`  ${SYM_CROSS} ${red(err.message)}`);
+    }
+  }
+  console.log(`  ${SYM_WARN} ${yellow('Local Supabase cannot run without the Supabase CLI. Choose another database setup,')}`);
+  console.log(`  ${yellow('or install it from https://supabase.com/docs/guides/local-development and run this again.')}`);
+  return false;
+}
+
+async function chooseDatabaseMode({ ask = askQuestion, supabaseReady = ensureSupabaseCli } = {}) {
   console.log('');
   hr();
   console.log(`  ${blue('Database Setup')}`);
@@ -1968,6 +2093,7 @@ async function chooseDatabaseMode({ ask = askQuestion } = {}) {
 
   for (;;) {
     const mode = parseDatabaseChoice(await ask(`  ${dim('Enter choice [1/2/3]:')} `));
+    if (mode === 'supabaselocal' && !(await supabaseReady())) continue;
     if (mode) return mode;
     console.log(`  ${SYM_WARN} ${yellow('Please enter 1, 2 or 3, or press Enter for 1.')}`);
   }
@@ -2095,6 +2221,12 @@ function isLocalDatabaseUrl(url) {
   } catch {
     return false;
   }
+}
+
+// The host a DATABASE_URL points at when that is another computer, else null.
+function remoteDatabaseHost(url) {
+  if (isLocalDatabaseUrl(url)) return null;
+  try { return new URL(url).hostname || null; } catch { return null; }
 }
 
 function pgClientFor(targetDir, databaseUrl) {
@@ -2315,7 +2447,7 @@ async function setUpAriDatabase(targetDir, isWin) {
   }
 }
 
-async function setupLocalPostgres(targetDir) {
+async function setupLocalPostgres(targetDir, { confirm = askYesNo, pgStartTimeoutMs = 30_000 } = {}) {
   console.log('');
   hr();
   console.log(`  ${blue('Local PostgreSQL Setup')}`);
@@ -2327,16 +2459,17 @@ async function setupLocalPostgres(targetDir) {
     schemaInitialized: false,
   };
 
+  let macFormula = null;
   // Ensure platform-specific PostgreSQL binaries are visible in this process.
   if (PLATFORM === 'darwin') {
-    const brewPgBin = '/opt/homebrew/opt/postgresql@17/bin';
-    const brewPgBinIntel = '/usr/local/opt/postgresql@17/bin';
+    // Versioned formulas are not on PATH. The one that will be used goes first.
+    const formula = macPostgresFormulas()[0];
     const pathEntries = process.env.PATH.split(':');
-    if (fs.existsSync(brewPgBin) && !pathEntries.includes(brewPgBin)) {
-      process.env.PATH = `${brewPgBin}:${process.env.PATH}`;
-    } else if (fs.existsSync(brewPgBinIntel) && !pathEntries.includes(brewPgBinIntel)) {
-      process.env.PATH = `${brewPgBinIntel}:${process.env.PATH}`;
+    for (const prefix of ['/opt/homebrew/opt', '/usr/local/opt']) {
+      const bin = path.join(prefix, formula ?? 'libpq', 'bin');
+      if (fs.existsSync(bin) && !pathEntries.includes(bin)) process.env.PATH = `${bin}:${process.env.PATH}`;
     }
+    macFormula = formula ?? null;
   } else if (PLATFORM === 'win32') {
     refreshWindowsPath();
     ensureWindowsPostgresPath();
@@ -2354,26 +2487,48 @@ async function setupLocalPostgres(targetDir) {
     else console.log(`  ${SYM_DASH} .env.local written (database setup incomplete)`);
   };
 
-  // 1. Check if PostgreSQL is running
+  // 1. A DATABASE_URL on another computer (Neon, a home server) is kept,
+  // before a local PostgreSQL is started or a new database made. ARI sets up
+  // its tables when it starts, as it does on every start.
+  const configured = existingDatabaseUrl(readTextFile(path.join(targetDir, '.env.local')) ?? '', 'postgres');
+  const remoteHost = configured?.url ? remoteDatabaseHost(configured.url) : null;
+  if (remoteHost) {
+    const reachable = await canConnect(targetDir, configured.url);
+    console.log(reachable
+      ? `  ${SYM_CHECK} Keeping the database already set in .env.local (${remoteHost})`
+      : `  ${SYM_WARN} ${yellow(`Could not connect to the database set in .env.local (${remoteHost}).`)}`);
+    if (reachable || !(await confirm('Replace it with a new, empty local database?', false))) {
+      if (!reachable) console.log(`  ${SYM_DASH} Keeping it. Check the DATABASE_URL in .env.local before starting ARI.`);
+      console.log(`  ${dim('To use a local database instead, remove DATABASE_URL from .env.local and run this again.')}`);
+      // Not about a PostgreSQL on this computer, so nothing to verify here.
+      delete result.pgReady;
+      result.dbUnchecked = true;
+      writeEnv(null);
+      return result;
+    }
+  }
+
+  // 2. Check if PostgreSQL is running
   const pgReady = run(pgIsReadyCmd) !== null;
 
   if (!pgReady) {
     console.log(`  ${SYM_DASH} PostgreSQL is not running. Attempting to start…`);
     if (PLATFORM === 'darwin') {
-      run('brew services start postgresql@17');
+      run(`brew services start ${macFormula ?? 'postgresql@17'}`);
     } else if (isWin) {
       run('powershell -NoProfile -Command "Get-Service postgresql-x64-* | Start-Service"');
     } else {
       run('sudo systemctl start postgresql');
     }
     // Re-check
-    const now = run(pgIsReadyCmd) !== null;
+    // `brew services` and Windows return before the server accepts connections.
+    const now = await waitUntil(() => run(pgIsReadyCmd) !== null, pgStartTimeoutMs);
     if (!now) {
       console.log(`  ${SYM_CROSS} ${red('Could not start PostgreSQL.')}`);
       if (PLATFORM === 'darwin') {
-        console.log(`  ${dim('Try: brew services start postgresql@17')}`);
+        console.log(`  ${dim(`Try: brew services start ${macFormula ?? 'postgresql@17'}`)}`);
         console.log(`  ${dim('You may need to add PostgreSQL to your PATH:')}`);
-        console.log(`  ${dim('export PATH="/opt/homebrew/opt/postgresql@17/bin:$PATH"')}`);
+        console.log(`  ${dim(`export PATH="/opt/homebrew/opt/${macFormula ?? 'postgresql@17'}/bin:$PATH"`)}`);
       } else if (isWin) {
         console.log(`  ${dim(`Try: net start ${detectWindowsPostgres().service}  (or open Services.msc)`)}`);
       } else {
@@ -2386,11 +2541,11 @@ async function setupLocalPostgres(targetDir) {
   console.log(`  ${SYM_CHECK} PostgreSQL is running`);
   result.pgReady = true;
 
-  // 2. Keep the DATABASE_URL already in .env.local when it works: every
+  // 3. Keep the DATABASE_URL already in .env.local when it works: every
   // install set up before ARI had its own role, or by hand, keeps the
   // database it has. One the installer can't read can't be checked either,
   // so it is kept as it is.
-  const existing = existingDatabaseUrl(readTextFile(path.join(targetDir, '.env.local')) ?? '', 'postgres');
+  const existing = remoteHost ? null : configured;
   if (existing?.unreadable) {
     console.log(`  ${SYM_DASH} Keeping the DATABASE_URL already set in .env.local`);
     console.log(`  ${dim('It refers to other variables, which only ARI fills in, so the installer could not')}`);
@@ -2399,7 +2554,7 @@ async function setupLocalPostgres(targetDir) {
     writeEnv(null);
     return result;
   }
-  const keepUrl = existing !== null && isLocalDatabaseUrl(existing.url) && await canConnect(targetDir, existing.url);
+  const keepUrl = existing !== null && await canConnect(targetDir, existing.url);
   let dbUrl = null;
   if (keepUrl) {
     console.log(`  ${SYM_CHECK} Using the database already set in .env.local`);
@@ -2606,7 +2761,7 @@ function dependenciesCheck(ariResult) {
   return { name: 'Dependencies', ok, detail: ok ? 'installed' : 'not installed' };
 }
 
-function runVerification(ariResult, supabaseResult) {
+function runVerification(ariResult, supabaseResult, dbMode) {
   // Make sure detect() calls below see binaries that were just installed in this
   // same Node process (winget mutates Machine PATH but not process.env.PATH).
   refreshWindowsPath();
@@ -2667,7 +2822,7 @@ function runVerification(ariResult, supabaseResult) {
     name: 'Node.js',
     ok: node.sufficient,
     detail: node.installed
-      ? `v${node.version}${node.sufficient ? ` ${dim('(≥ 18 ✔)')}` : ` ${red('(< 18)')}`}`
+      ? `v${node.version}${node.sufficient ? ` ${dim(`(≥ ${MIN_NODE_VERSION} ✔)`)}` : ` ${red(`(< ${MIN_NODE_VERSION})`)}`}`
       : 'not found',
   });
 
@@ -2692,8 +2847,9 @@ function runVerification(ariResult, supabaseResult) {
   const supabase = detectSupabaseCli();
   checks.push({
     name: 'Supabase CLI',
-    ok: supabase.installed,
-    detail: supabase.installed ? `v${supabase.version}` : 'not found',
+    // Only Local Supabase uses it.
+    ok: supabase.installed || dbMode !== 'supabaselocal',
+    detail: supabase.installed ? `v${supabase.version}` : dbMode === 'supabaselocal' ? 'not found' : 'not needed',
   });
 
   // PostgreSQL Client
@@ -2951,6 +3107,15 @@ async function main() {
     await pressEnter('Ready to start? Press ENTER');
   }
 
+  // install.sh and install.ps1 upgrade an old Node.js before this runs. One
+  // that is still old (nvm, mise or fnm first on PATH, or an older launcher)
+  // is the user's to change: nothing after this would work.
+  const node = detectNode();
+  if (node.installed && !node.sufficient) {
+    reportFatal({ fatal: oldNodeMessage(node.version) });
+    process.exit(1);
+  }
+
   // Install tools
   const toolResults = await installTools();
 
@@ -2985,7 +3150,7 @@ async function main() {
   }
 
   // Verification
-  runVerification(ariResult, dbResult);
+  runVerification(ariResult, dbResult, dbMode);
 
   const exitCode = concludeInstall(ariResult, dbResult);
   process.stdout.write(SHOW_CURSOR);
@@ -3012,9 +3177,18 @@ export {
   getInstallCmd,
   installDependencies,
   installOutcome,
+  installSupabaseCliLinux,
+  isAriCheckout,
+  isUnsafeInstallPath,
+  findLinuxPostgresServer,
+  parseMacPostgresFormulas,
+  remoteDatabaseHost,
+  supabaseLinuxAsset,
+  detectNode,
+  detectPostgresServer,
+  detectSupabaseCli,
   installPrompt,
   isLocalDatabaseUrl,
-  isUnsafeInstallPath,
   isPathInUse,
   isYes,
   manualCloneCommand,

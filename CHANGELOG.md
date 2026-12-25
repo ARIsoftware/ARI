@@ -21,6 +21,13 @@ Releases are tags named `X.Y.Z` on `main`. Earlier releases are described by the
 
 ### Installer
 
+- Re-running the installer keeps a `DATABASE_URL` that points to another computer (Neon, a home server) and asks before replacing one it can't reach. Before, it switched ARI to a new, empty local database without saying so.
+- Switching from Local Supabase to another database takes effect. Before, `.env.supabase.local` stayed in place and kept ARI on the old database. It is now renamed to a backup.
+- A folder that holds another Node.js project is no longer taken for ARI.
+- On macOS, a PostgreSQL that is already there (another Homebrew version, or Postgres.app) is used. Before, version 17 was installed next to it, on the same port. The installer also waits for PostgreSQL to finish starting.
+- Node.js 22.19 or newer is required, as ARI's dependencies need it, and the installer asks before upgrading an older one. Before, version 18 was accepted and ARI then failed to start.
+- On Linux, the PostgreSQL client alone is no longer taken for the server, new servers on Fedora, RHEL and openSUSE accept ARI's password login, and a new server on Arch no longer lets every local user in as a superuser without a password.
+- Local Supabase can be chosen on Linux: the installer offers to install the Supabase CLI it needs.
 - The installer works on Windows again. Before, it refused every folder, the default one included, with "Install path contains unsupported characters".
 - Claude Code is optional. Pressing Enter at its prompt skips it, and declining no longer says it is required: ARI works with any AI assistant, or none. Before, Enter installed it.
 - On Linux, pnpm, the Vercel CLI and Claude Code install where Node.js came without npm, as it does on Arch and Omarchy. Before, each failed with `npm: command not found`. pnpm now comes from the Arch repos there, and Claude Code from its native installer on every Linux. Elsewhere npm is installed first when missing, and `sudo` is used only when npm's global folder belongs to root (Node.js from the distro or NodeSource), where `npm install -g` failed before with a permission error.

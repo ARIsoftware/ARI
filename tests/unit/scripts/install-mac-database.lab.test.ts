@@ -212,7 +212,7 @@ posix('the installer on macOS, against stand-in PostgreSQL tools', () => {
 
     const result = await (await installer()).setupLocalPostgres(target)
 
-    expect(ran()).toEqual(['pg_isready -q'])
+    expect(ran()).toEqual(['brew list --formula -1', 'pg_isready -q'])
     expect(databaseUrl()).toBe(url('ari'))
     expect(result).toMatchObject({ dbCreated: true, dbName: 'ari' })
   })

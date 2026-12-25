@@ -61,13 +61,13 @@
     }
 
     function Install-NodeJS {
-        Write-Info "Node.js (v18+) is required but not installed or outdated."
+        Write-Info "Node.js (v$MinNode+) is required but not installed or outdated."
         Write-Host "  Node.js is the JavaScript runtime that powers ARI."
         Write-Host ""
         $yn = Read-Host "  Install Node.js via winget? [Y/n]"
         if ([string]::IsNullOrWhiteSpace($yn)) { $yn = "Y" }
         if ($yn -notmatch "^[Yy]") {
-            throw "Node.js v18+ is required. Cannot continue without it."
+            throw "Node.js v$MinNode+ is required. Cannot continue without it."
         }
 
         # --source winget pins to the community source and avoids the multi-
@@ -98,6 +98,15 @@
         $cmd = Get-Command node -ErrorAction SilentlyContinue
         if ($cmd) { return $cmd.Source }
         return Find-NodeExe
+    }
+
+    # SYNC: MIN_NODE_VERSION in scripts/install.mjs.
+    $MinNode = "22.19.0"
+
+    function Test-NodeVersion([string]$version) {
+        $parsed = $null
+        if (-not [version]::TryParse(($version -replace '-.*$', ''), [ref]$parsed)) { return $false }
+        return $parsed -ge [version]$MinNode
     }
 
     function Get-NodeVersion {
@@ -145,14 +154,19 @@
         $nodeVer = Get-NodeVersion
         $needInstall = $true
         if ($nodeVer) {
-            $major = [int]($nodeVer.Split('.')[0])
-            if ($major -ge 18) {
+            if (Test-NodeVersion $nodeVer) {
                 $needInstall = $false
             } else {
-                Write-Warn "Node.js v$nodeVer found but v18+ is required."
+                Write-Warn "Node.js v$nodeVer found, but ARI needs v$MinNode or newer."
             }
         }
         if ($needInstall) { Install-NodeJS }
+
+        # nvm-windows or fnm can still put an older one first on PATH.
+        $nodeVer = Get-NodeVersion
+        if (-not (Test-NodeVersion $nodeVer)) {
+            throw "ARI needs Node.js v$MinNode or newer (found: $nodeVer). Install the current LTS from https://nodejs.org/ and re-run."
+        }
 
         # The installer is ESM (scripts/install.mjs) and must keep its .mjs
         # extension when run from TEMP — there's no package.json there to
