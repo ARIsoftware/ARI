@@ -3189,6 +3189,7 @@ export {
   detectSupabaseCli,
   installPrompt,
   isLocalDatabaseUrl,
+  isUnsafeInstallPath,
   isPathInUse,
   isYes,
   manualCloneCommand,
